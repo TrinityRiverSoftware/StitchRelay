@@ -1,10 +1,19 @@
-# StitchRelay 0.2.0
+# StitchRelay 0.3.0
 
-The Local tab provides a local multiplayer simulation for Swift 6, iOS 16+ and macOS 13+. Both players run in one process. No server, accounts or external dependencies are required.
+StitchRelay is an experimental Swift 6 package for local multiplayer sessions and QR pairing. It supports iOS 16+ and macOS 13+. Cross-device message transport is still in development.
 
-## Try it
+## Try StitchRelay Lab
 
-Open Examples/RelayDemo/RelayDemo.xcodeproj in Xcode and select an iPhone simulator. Select Local. Roll as Host and then as Guest. Each roll should appear in the other seat’s received history exactly once. Run `swift test` in the package root for routing, lifecycle and serialization tests.
+Open [RelayDemo.xcodeproj](Examples/RelayDemo/RelayDemo.xcodeproj) in Xcode and run the iOS app on an iPhone simulator or device. No account or server is needed.
+
+1. In **Room**, tap each seat to mark both players ready. Readiness is optional.
+2. In **Demos**, play tic-tac-toe by alternating turns on one screen. Switch to dice, counter, chat or checklist to send actions as either player.
+3. In **Monitor**, add 500 ms of delay and enable **Drop next action**. Return to the board and tap an empty square twice, waiting for the delay between taps. The first attempt leaves the board unchanged. The second places the mark. Inspect the event log for both outcomes.
+4. Disconnect in **Room** and reopen. The app creates a fresh room and temporary keys. Demo state and counters live in memory across room changes. Restart the app to clear them.
+
+Each action travels through LocalRelay between two seats in the same process. The shared display updates after the receiving seat decrypts the action. Delivery time includes simulated delay and local processing. The monitor keeps 100 events and omits chat content. The separate **Pair** tab uses device identities for QR exchange and does not carry demo moves.
+
+Run `swift test` from the repository root to exercise the library and Lab model. The example model is a test dependency and is excluded from the StitchRelay library product.
 
 ## Integrate a game
 
@@ -39,7 +48,7 @@ The game owns turn order, authorization, validation and state. A successful send
 
 Room JSON contains id and host UUIDs and integer capacity. Session handles stay local. Message JSON contains version (1), id, roomID, sender (UUIDs) and payload (base64 JSON bytes). Decode rejects unsupported versions. Use a Codable enum to distinguish different game events.
 
-## Pairing in 0.2.0
+## Pairing on two devices
 
 Use two devices with clocks set automatically. Open Pair on both. Create an invitation on the host. Scan it on the guest, then scan the guest reply on the host. Check that the room IDs match. You can also share and paste each link through a trusted channel. The custom links are parsed inside the app. They do not auto-launch it.
 

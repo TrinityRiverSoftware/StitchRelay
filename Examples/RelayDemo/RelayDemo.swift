@@ -3,62 +3,183 @@ import StitchRelay
 
 @main
 struct RelayDemo: App {
-    var body: some Scene { WindowGroup { TabView { PairView().tabItem { Label("Pair", systemImage: "qrcode") }; MatchView().tabItem { Label("Local", systemImage: "die.face.5") } } } }
+    @StateObject private var lab = Lab()
+
+    var body: some Scene {
+        WindowGroup {
+            TabView {
+                Dashboard().tabItem { Label("Room", systemImage: "person.2") }
+                Demos().tabItem { Label("Demos", systemImage: "gamecontroller") }
+                PairView().tabItem { Label("Pair", systemImage: "qrcode") }
+                Monitor().tabItem { Label("Monitor", systemImage: "waveform.path.ecg") }
+            }
+            .environmentObject(lab)
+            .task { await lab.connect() }
+        }
+    }
 }
 
-private struct Move: Codable, Sendable { let roll: Int }
+private struct Dashboard: View {
+    @EnvironmentObject var lab: Lab
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Label(lab.online ? "Local room open" : "Room closed",
+                          systemImage: lab.online ? "lock.fill" : "lock.open")
+                        .font(.headline).foregroundStyle(lab.online ? Color.teal : .secondary)
+                    if let room = lab.room {
+                        Text(room.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    Button(lab.online ? "Disconnect both seats" : "Open a new room") {
+                        Task {
+                            if lab.online { await lab.close() } else { await lab.connect() }
+                        }
+                    }.disabled(lab.busy)
+                } footer: {
+                    Text("Both players run on this device. Each room uses fresh encryption keys. Demo progress stays on screen when you reconnect.")
+                }
+                if lab.online {
+                    Section("Player lobby") {
+                        ForEach(0..<2) { i in
+                            Button {
+                                Task { await lab.send(.ready, from: i) }
+                            } label: {
+                                LabeledContent(lab.names[i], value: lab.ready[i] ? "Ready ✓" : "Tap to ready")
+                            }.disabled(lab.busy)
+                        }
+                        if lab.ready.allSatisfy({ $0 }) { Text("Both ready. Open Demos to play.") }
+                    }
+                }
+                Stats()
+                Section("Try it") {
+                    Text("Play both sides of a game in Demos. In Monitor, drop the next move and watch the board stay put.")
+                    Text("Pair is a separate QR exchange for two devices. It does not connect this room.")
+                }
+            }.navigationTitle("StitchRelay Lab")
+        }
+    }
+}
 
-private struct MatchView: View {
-    @State private var host: Session?
-    @State private var guest: Session?
-    @State private var history: [String] = []
-    @State private var failure: String?
+private struct Stats: View {
+    @EnvironmentObject var lab: Lab
+    var body: some View {
+        Section("Local delivery") {
+            LabeledContent("Send attempts", value: String(lab.sent))
+            LabeledContent("Received", value: String(lab.received))
+            LabeledContent("Simulated drops before send", value: String(lab.dropped))
+            LabeledContent("Last delivery", value: lab.received == 0 ? "—" : "\(lab.elapsed) ms")
+        }
+    }
+}
+
+private struct Monitor: View {
+    @EnvironmentObject var lab: Lab
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("Added delay", value: "\(Int(lab.delay)) ms")
+                    Slider(value: $lab.delay, in: 0...2000, step: 100).accessibilityLabel("Added delay")
+                    Toggle("Drop next action", isOn: $lab.dropNext)
+                } footer: {
+                    Text("These controls simulate delivery conditions on this device. Last delivery includes added delay.")
+                }
+                Stats()
+                Section("Recent events") {
+                    Button("Clear log") { lab.events.removeAll() }
+                    ForEach(lab.events) { event in
+                        VStack(alignment: .leading) {
+                            Text(event.time, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(event.text)
+                        }
+                    }
+                }
+            }.navigationTitle("Monitor")
+        }
+    }
+}
+
+private struct Demos: View {
+    @EnvironmentObject var lab: Lab
+    @State private var draft = ""
+    @State private var selected = 0
+    let demos = ["Tic-tac-toe", "Dice", "Counter", "Chat", "Checklist"]
+    let supplies = ["Water", "Apples", "Bread"]
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Local match · one device") {
-                    player("Host", host)
-                    player("Guest", guest)
+                Picker("Demo", selection: $selected) {
+                    ForEach(demos.indices, id: \.self) { Text(demos[$0]).tag($0) }
                 }
-                Section("Received moves") {
-                    if history.isEmpty { Text("Roll from either seat to begin.").foregroundStyle(.secondary) }
-                    ForEach(history.indices, id: \.self) { Text(history[$0]) }
-                    if let failure { Text(failure).foregroundStyle(.red) }
+                if !lab.online { Text("Open a local room in the Room tab to play.") }
+                if lab.busy { ProgressView("In progress") }
+                Section {
+                    if selected != 0 {
+                        Picker("Send as", selection: $lab.seat) {
+                            Text("Host").tag(0)
+                            Text("Guest").tag(1)
+                        }.pickerStyle(.segmented)
+                    }
+                    controls
+                }.disabled(!lab.online || lab.busy)
+                if let latest = lab.events.first {
+                    Section("Last event") { Text(latest.text).font(.callout) }
+                }
+            }.navigationTitle("Demos")
+        }
+    }
+
+    @ViewBuilder var controls: some View {
+        switch selected {
+        case 0:
+            Text(lab.board.result ?? (lab.board.turn == 0 ? "Host’s turn · X" : "Guest’s turn · O")).font(.headline)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3)) {
+                ForEach(0..<9) { i in
+                    let mark = lab.board.cells[i]
+                    Button { send(.move(i), from: lab.board.turn) } label: {
+                        Text(mark).font(.largeTitle.bold())
+                            .foregroundStyle(mark == "X" ? Color.indigo : .teal)
+                            .frame(maxWidth: .infinity).frame(height: 72)
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                    }.buttonStyle(.plain)
+                        .disabled(!mark.isEmpty || lab.board.result != nil)
+                        .accessibilityLabel("Square \(i + 1), \(mark.isEmpty ? "empty" : mark)")
                 }
             }
-            .navigationTitle("StitchRelay")
-            .task {
-                let relay = LocalRelay()
-                do {
-                    let first = try await relay.create()
-                    let second = try await relay.join(first.room.id)
-                    host = first
-                    guest = second
-                } catch { failure = error.localizedDescription }
+            Button("Reset board") { send(.clear) }
+        case 1:
+            ForEach(0..<2) { i in
+                LabeledContent(lab.names[i], value: lab.rolls[i] == 0 ? "—" : String(lab.rolls[i]))
+            }
+            Button("Roll a die") { send(.roll(Int.random(in: 1...6))) }
+        case 2:
+            Text(String(lab.count)).font(.largeTitle.monospacedDigit())
+            HStack {
+                Button("Subtract") { send(.count(-1)) }
+                Spacer()
+                Button("Add") { send(.count(1)) }
+            }.buttonStyle(.bordered)
+        case 3:
+            TextField("Message", text: $draft)
+            Button("Send") {
+                send(.chat(String(draft.prefix(500))))
+                draft = ""
+            }.disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ForEach(lab.chat.indices, id: \.self) { Text(lab.chat[$0]) }
+        default:
+            ForEach(supplies.indices, id: \.self) { i in
+                Button { send(.toggle(i)) } label: {
+                    Label(supplies[i], systemImage: lab.checked.contains(i) ? "checkmark.circle.fill" : "circle")
+                }
             }
         }
     }
 
-    private func player(_ name: String, _ seat: Session?) -> some View {
-        Button {
-            Task {
-                do { try await seat?.send(Move(roll: Int.random(in: 1...6))) }
-                catch { failure = error.localizedDescription }
-            }
-        } label: {
-            Label("Roll as \(name)", systemImage: "die.face.5")
-        }
-        .disabled(seat == nil)
-        .task(id: seat?.playerID) {
-            guard let seat else { return }
-            for await message in seat.messages {
-                do {
-                    let move = try message.decode(Move.self)
-                    history.insert("\(name) received a \(move.roll)", at: 0)
-                } catch { failure = error.localizedDescription }
-            }
-        }
+    func send(_ action: Action, from player: Int? = nil) {
+        let sender = player ?? lab.seat
+        Task { await lab.send(action, from: sender) }
     }
 }
 

@@ -1,0 +1,62 @@
+import Testing
+@testable import LabModel
+
+@Test func boardRules() {
+    var board = Board()
+    board.play(0, by: 1)
+    board.play(-1, by: 0)
+    #expect(board.cells[0].isEmpty)
+    board.play(0, by: 0)
+    board.play(0, by: 1)
+    #expect(board.cells[0] == "X")
+    for i in [3, 1, 4, 2, 5] { board.play(i, by: board.turn) }
+    #expect(board.result == "X wins")
+    #expect(board.cells[5].isEmpty)
+    board = Board()
+    for i in [0,1,2,4,3,5,7,6,8] { board.play(i, by: board.turn) }
+    #expect(board.result == "Draw")
+}
+
+@MainActor
+private func deliver(_ action: Action, from seat: Int, in lab: Lab) async throws {
+    await lab.send(action, from: seat)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while lab.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+    try #require(!lab.busy)
+}
+
+@Test @MainActor func encryptedLocalDemos() async throws {
+    let lab = Lab()
+    await lab.connect()
+    let original = try #require(lab.room)
+    lab.dropNext = true
+    try await deliver(.move(0), from: 0, in: lab)
+    #expect(lab.board.cells[0].isEmpty)
+    #expect(lab.dropped == 1)
+    #expect(lab.sent == 0)
+    try await deliver(.move(0), from: 0, in: lab)
+    try await deliver(.move(1), from: 1, in: lab)
+    #expect(lab.board.cells.prefix(2) == ["X", "O"])
+    try await deliver(.clear, from: 1, in: lab)
+    #expect(lab.board.cells.allSatisfy { $0.isEmpty })
+    try await deliver(.chat("test"), from: 1, in: lab)
+    try await deliver(.ready, from: 0, in: lab)
+    try await deliver(.roll(6), from: 0, in: lab)
+    try await deliver(.toggle(2), from: 1, in: lab)
+    try await deliver(.count(1), from: 0, in: lab)
+    #expect(lab.chat == ["Guest · test"])
+    #expect(lab.ready[0])
+    #expect(lab.rolls[0] == 6)
+    #expect(lab.checked == [2])
+    #expect(lab.count == 1)
+    #expect(lab.sent == 8 && lab.received == 8)
+    await lab.close()
+    await lab.send(.count(1), from: 1)
+    #expect(lab.sent == 8)
+    await lab.connect()
+    #expect(lab.room != original)
+    #expect(!lab.ready[0])
+    try await deliver(.count(-1), from: 1, in: lab)
+    #expect(lab.count == 0)
+    await lab.close()
+}

@@ -6,6 +6,7 @@ let package = Package(
     products: [.library(name: "StitchRelay", targets: ["StitchRelay"])],
     targets: [
         .target(name: "StitchRelay"),
-        .testTarget(name: "StitchRelayTests", dependencies: ["StitchRelay"])
+        .target(name: "LabModel", dependencies: ["StitchRelay"], path: "Examples/RelayDemo/Model"),
+        .testTarget(name: "StitchRelayTests", dependencies: ["StitchRelay", "LabModel"])
     ]
 )
