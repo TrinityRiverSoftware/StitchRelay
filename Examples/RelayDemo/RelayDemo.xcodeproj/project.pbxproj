@@ -1,0 +1,20 @@
+// !$*UTF8*$!
+{ archiveVersion = 1; objectVersion = 56; objects = {
+A1 = {isa = PBXProject; buildConfigurationList = A2; compatibilityVersion = "Xcode 14.0"; mainGroup = A3; packageReferences = (A4,); targets = (A5,); };
+A2 = {isa = XCConfigurationList; buildConfigurations = (B1,B2,); defaultConfigurationName = Release; };
+A3 = {isa = PBXGroup; children = (A6,A7,); sourceTree = "<group>"; };
+A4 = {isa = XCLocalSwiftPackageReference; relativePath = "../.."; };
+A5 = {isa = PBXNativeTarget; buildConfigurationList = A8; buildPhases = (A9,AA,); name = RelayDemo; productName = RelayDemo; productReference = A7; productType = "com.apple.product-type.application"; packageProductDependencies = (AB,); };
+A6 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayDemo.swift; sourceTree = "<group>"; };
+A7 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = RelayDemo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+A8 = {isa = XCConfigurationList; buildConfigurations = (B3,B4,); defaultConfigurationName = Release; };
+A9 = {isa = PBXSourcesBuildPhase; files = (AC,); };
+AA = {isa = PBXFrameworksBuildPhase; files = (AD,); };
+AB = {isa = XCSwiftPackageProductDependency; package = A4; productName = StitchRelay; };
+AC = {isa = PBXBuildFile; fileRef = A6; };
+AD = {isa = PBXBuildFile; productRef = AB; };
+B1 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 6.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
+B2 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 6.0; }; };
+B3 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; PRODUCT_BUNDLE_IDENTIFIER = dev.stitchrelay.demo; }; };
+B4 = {isa = XCBuildConfiguration; name = Release; buildSettings = {GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; PRODUCT_BUNDLE_IDENTIFIER = dev.stitchrelay.demo; }; };
+}; rootObject = A1; }
