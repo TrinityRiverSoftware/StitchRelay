@@ -1,10 +1,10 @@
-# StitchRelay 0.1.0
+# StitchRelay 0.2.0
 
-Phase 1 provides a local multiplayer simulation for Swift 6, iOS 16+ and macOS 13+. Both players run in one process. No server, accounts or external dependencies are required.
+The Local tab provides a local multiplayer simulation for Swift 6, iOS 16+ and macOS 13+. Both players run in one process. No server, accounts or external dependencies are required.
 
 ## Try it
 
-Open Examples/RelayDemo/RelayDemo.xcodeproj in Xcode and select an iPhone simulator. Roll as Host and then as Guest. Each roll should appear in the other seat’s received history exactly once. Run `swift test` in the package root for routing, lifecycle and serialization tests.
+Open Examples/RelayDemo/RelayDemo.xcodeproj in Xcode and select an iPhone simulator. Select Local. Roll as Host and then as Guest. Each roll should appear in the other seat’s received history exactly once. Run `swift test` in the package root for routing, lifecycle and serialization tests.
 
 ## Integrate a game
 
@@ -39,6 +39,24 @@ The game owns turn order, authorization, validation and state. A successful send
 
 Room JSON contains id and host UUIDs and integer capacity. Session handles stay local. Message JSON contains version (1), id, roomID, sender (UUIDs) and payload (base64 JSON bytes). Decode rejects unsupported versions. Use a Codable enum to distinguish different game events.
 
-Room IDs are public identifiers. This release has no authentication, encryption, QR invitations, networking, replay or persistence. Do not use it to exchange secrets. Next, implement trusted pairing and a network transport, then test two physical devices on separate networks.
+## Pairing in 0.2.0
 
-Use semantic version tags beginning with 0.1.0 when publishing. Before 1.0, minor releases may change the API. Envelope versions evolve independently.
+Use two devices with clocks set automatically. Open Pair on both. Create an invitation on the host. Scan it on the guest, then scan the guest reply on the host. Check that the room IDs match. You can also share and paste each link through a trusted channel. The custom links are parsed inside the app. They do not auto-launch it.
+
+The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. The guest cannot tell whether the host has accepted until a transport delivers a response.
+
+```swift
+let host = try DeviceIdentity.persistent(service: "com.example.game")
+let invitation = try host.invite(roomID: UUID())
+// On a separate device, use its own identity and the scanned URL.
+let guest = DeviceIdentity()
+let response = try guest.respond(to: invitation.link)
+// Host scans response.reply.
+let channel = try await invitation.accept(response.reply)
+let packet = try channel.seal("ready")
+let received = try response.channel.open(packet, as: String.self)
+```
+
+Trust depends on scanning the intended player's screen or using an authenticated channel for both links. Codes carry stable public keys. Avoid public posting. CryptoKit provides Curve25519 key agreement, HKDF-SHA256 and ChaChaPoly for directional payloads. There is no forward secrecy, replay tracking, proof of receipt or durable peer roster. Do not use the prototype for sensitive data. The pairing demo is independent of LocalRelay. The next milestone is moving sealed packets between devices and confirming the handshake.
+
+Use semantic version tags when publishing. Before 1.0, minor releases may change the API. Envelope versions evolve independently.
