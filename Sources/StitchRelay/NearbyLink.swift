@@ -3,14 +3,14 @@ import CryptoKit
 import Network
 import OSLog
 
-/// A single, ordered, encrypted TCP connection for one paired room.
+/// An ordered, encrypted session for one paired room.
 /// Retain the link until close(). Create a new link after disconnection.
 @MainActor public final class NearbyLink<Value: Codable & Sendable> {
     public enum Event: Sendable {
         case listening, connected, received(Value), closed(String)
     }
 
-    public enum LinkError: Error { case unavailable, oversized, invalidFrame }
+    public enum LinkError: Error { case unavailable, oversized, invalidFrame, queueFull }
 
     public let events: AsyncStream<Event>
     private let output: AsyncStream<Event>.Continuation
@@ -24,7 +24,24 @@ import OSLog
     public private(set) var verificationCode: String?
     public var onApprovalRequested: ((String) -> Void)?
     public var pairedChannel: PairedChannel? { ready ? channel : nil }
-    private let challenge = UUID()
+    /// Called on interruption and again when ordered delivery resumes.
+    public var onRecoveryChange: ((Bool) -> Void)?
+    public private(set) var isRecovering = false
+    private var challenge = UUID()
+    private var advertising = false
+    private var supportsRecovery = true
+    private var established = false
+    private var generation = 0
+    private var recoveryName: String?
+    private var heartbeat: Task<Void, Never>?
+    private var retry: Task<Void, Never>?
+    private var expiry: Task<Void, Never>?
+    private var attempts = 0
+    private var lastSeen = ContinuousClock.now
+    private var acknowledged = 0
+    private var outbox: [Data] = []
+    private var awaitingResume = false
+    var recoveryWindow: Duration = .seconds(60)
     private var peerChallenge: UUID?
     /// Optional setup updates for presenting connection progress without exposing pairing data.
     public var onProgress: ((String) -> Void)?
@@ -57,11 +74,15 @@ import OSLog
     private var received = 0
     private let queue = DispatchQueue(label: "StitchRelay.Nearby")
     private var service: String { "_stitchrelay._tcp" }
-    private var name: String { roomID.uuidString }
+    private var name: String { recoveryName ?? roomID.uuidString }
     var port: NWEndpoint.Port? { listener?.port }
 
     private enum Frame: Codable {
-        case hello(UUID)
+        case hello(UUID, recovery: Bool?)
+        case resume(UUID, Int)
+        case receipt(UUID, Int)
+        case heartbeat(UUID)
+        case goodbye(UUID)
         case confirm(UUID)
         case payload(UUID, Int, Value)
     }
@@ -113,6 +134,9 @@ import OSLog
 
     func listen(advertise: Bool) throws {
         guard !started, !ended, reply == nil else { throw LinkError.unavailable }
+        advertising = advertise
+        if !advertise { supportsRecovery = false }
+        let epoch = generation
         let server = try NWListener(using: parameters)
         started = true
         listener = server
@@ -123,28 +147,28 @@ import OSLog
                 guard case .add(let endpoint) = change,
                       case .service(let registered, _, _, _) = endpoint else { return }
                 Task { @MainActor in
-                    guard let self, !self.ended, self.socket == nil else { return }
+                    guard let self, self.generation == epoch, !self.ended, self.socket == nil else { return }
                     guard registered == self.name else {
-                        self.finish("Room name already in use. Create a new invitation.")
+                        self.lost("Room name already in use. Create a new invitation.")
                         return
                     }
-                    self.emit(.listening)
+                    if !self.isRecovering { self.emit(.listening) }
                 }
             }
         }
         server.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in
-                guard let self, !self.ended, self.socket == nil else { connection.cancel(); return }
+                guard let self, self.generation == epoch, !self.ended, self.socket == nil else { connection.cancel(); return }
                 self.attach(connection)
             }
         }
         server.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
-                guard let self, self.listener != nil else { return }
+                guard let self, self.generation == epoch, self.listener != nil else { return }
                 switch state {
                 case .ready where !advertise: self.emit(.listening)
                 case .waiting(let error): self.waiting(error)
-                case .failed(let error): self.finish(error.localizedDescription)
+                case .failed(let error): self.lost(error.localizedDescription)
                 default: break
                 }
             }
@@ -158,21 +182,22 @@ import OSLog
         guard !started, !ended, offer == nil else { throw LinkError.unavailable }
         started = true
         progress("Looking for the other player on the local network…")
+        let epoch = generation
         let search = NWBrowser(for: .bonjour(type: service, domain: nil), using: parameters)
         browser = search
         search.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
-                guard let self, self.browser != nil else { return }
+                guard let self, self.generation == epoch, self.browser != nil else { return }
                 switch state {
                 case .waiting(let error): self.waiting(error)
-                case .failed(let error): self.finish("Bonjour discovery failed (\(error))")
+                case .failed(let error): self.lost("Bonjour discovery failed (\(error))")
                 default: break
                 }
             }
         }
         search.browseResultsChangedHandler = { [weak self] results, _ in
             Task { @MainActor in
-                guard let self, let browser = self.browser, !self.ended else { return }
+                guard let self, self.generation == epoch, let browser = self.browser, !self.ended else { return }
                 for result in results {
                     guard case .service(let found, _, _, _) = result.endpoint, found == self.name else { continue }
                     self.browser = nil
@@ -189,6 +214,7 @@ import OSLog
     func connect(to endpoint: NWEndpoint) throws {
         guard !started, !ended, offer == nil else { throw LinkError.unavailable }
         started = true
+        supportsRecovery = false
         attach(NWConnection(to: endpoint, using: .tcp))
     }
 
@@ -197,17 +223,18 @@ import OSLog
         timer = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard let self, !Task.isCancelled else { return }
-            self.finish("Timed out. Last step: \(self.stage)")
+            self.lost("Timed out. Last step: \(self.stage)")
         }
     }
 
     private func attach(_ connection: NWConnection) {
         progress("Room found. Opening TCP connection…")
         socket = connection
-        timeout(seconds: 30)
+        let epoch = generation
+        timeout(seconds: isRecovering ? 8 : 30)
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
-                guard let self, !self.ended else { return }
+                guard let self, self.generation == epoch, !self.ended else { return }
                 switch state {
                 case .waiting(let error): self.waiting(error)
                 case .ready:
@@ -218,10 +245,10 @@ import OSLog
                             self.reply = nil
                             self.timeout(seconds: 90)
                         }
-                        if self.channel != nil { try self.write(.hello(self.challenge)) }
+                        if self.channel != nil { try self.write(.hello(self.challenge, recovery: self.supportsRecovery)) }
                         self.read(4, header: true)
                     } catch { self.finish("Handshake failed") }
-                case .failed(let error): self.finish(error.localizedDescription)
+                case .failed(let error): self.lost(error.localizedDescription)
                 default: break
                 }
             }
@@ -230,8 +257,13 @@ import OSLog
     }
 
     public func send(_ value: Value) throws {
-        guard ready, !ended, let peerChallenge else { throw LinkError.unavailable }
-        try write(.payload(peerChallenge, sent, value))
+        guard !ended, ready || isRecovering, let channel else { throw LinkError.unavailable }
+        guard outbox.count < 64 else { throw LinkError.queueFull }
+        let frame = Frame.payload(peerChallenge ?? challenge, sent, value)
+        let bytes = try channel.seal(frame)
+        guard bytes.count <= 65536 else { throw LinkError.oversized }
+        if supportsRecovery { outbox.append(try JSONEncoder().encode(value)) }
+        if ready { try sendPacket(bytes) }
         sent += 1
     }
 
@@ -245,18 +277,20 @@ import OSLog
         guard bytes.count <= 65536 else { throw LinkError.oversized }
         var size = UInt32(bytes.count).bigEndian
         let packet = withUnsafeBytes(of: &size) { Data($0) } + bytes
+        let epoch = generation
         socket.send(content: packet, completion: .contentProcessed { [weak self] error in
-            if let error { Task { @MainActor in self?.finish(error.localizedDescription) } }
+            if let error { Task { @MainActor in if self?.generation == epoch { self?.lost(error.localizedDescription) } } }
         })
     }
 
     private func read(_ count: Int, header: Bool) {
+        let epoch = generation
         socket?.receive(minimumIncompleteLength: count, maximumLength: count) {
             [weak self] bytes, _, complete, error in
             Task { @MainActor in
-                guard let self, !self.ended else { return }
+                guard let self, self.generation == epoch, !self.ended else { return }
                 guard let bytes, bytes.count == count else {
-                    self.finish(error?.localizedDescription ?? "Peer disconnected")
+                    self.lost(error?.localizedDescription ?? "Peer disconnected")
                     return
                 }
                 do {
@@ -269,56 +303,168 @@ import OSLog
                             self.channel = try offer.accept(bytes)
                             self.offer = nil
                             self.invitation = nil
-                            try self.write(.hello(self.challenge))
+                            try self.write(.hello(self.challenge, recovery: self.supportsRecovery))
                         } else if let channel = self.channel {
                             try self.accept(channel.open(bytes, as: Frame.self))
                         } else { throw LinkError.invalidFrame }
                         self.read(4, header: true)
                     }
-                    if complete { self.finish("Peer disconnected") }
+                    if complete && self.generation == epoch { self.lost("Peer disconnected") }
                 } catch { self.finish("Invalid or unauthenticated packet") }
             }
         }
     }
 
     private func accept(_ frame: Frame) throws {
+        lastSeen = .now
         switch frame {
-        case .hello(let nonce) where peerChallenge == nil:
+        case .hello(let nonce, let recover) where peerChallenge == nil:
+            if established && recover != true { throw LinkError.invalidFrame }
+            supportsRecovery = supportsRecovery && recover == true
             peerChallenge = nonce
             if !manual { try write(.confirm(nonce)) }
-        case .confirm(let nonce) where !ready && !pending && peerChallenge != nil && nonce == challenge:
-            if manual, let channel {
+        case .confirm(let nonce) where !ready && !awaitingResume && !pending && peerChallenge != nil && nonce == challenge:
+            if isRecovering, let peerChallenge {
+                awaitingResume = true
+                try write(.resume(peerChallenge, received))
+            } else if manual, let channel {
                 pending = true
                 timeout(seconds: 60)
                 progress("Waiting for host approval…")
                 onApprovalRequested?(Self.fingerprint(channel.peerKey))
             } else { connected() }
+        case .resume(let nonce, let count) where awaitingResume && nonce == challenge:
+            guard let peerChallenge else { throw LinkError.invalidFrame }
+            try acknowledge(count)
+            for (offset, bytes) in outbox.enumerated() {
+                let value = try JSONDecoder().decode(Value.self, from: bytes)
+                try write(.payload(peerChallenge, acknowledged + offset, value))
+            }
+            connected()
+        case .receipt(let nonce, let count) where ready && supportsRecovery && nonce == challenge:
+            try acknowledge(count)
+        case .heartbeat(let nonce) where ready && supportsRecovery && nonce == challenge:
+            break
+        case .goodbye(let nonce) where ready && nonce == challenge:
+            finish("Peer left")
         case .payload(let nonce, let sequence, let value)
             where ready && nonce == challenge && sequence == received:
             received += 1
             emit(.received(value))
+            if supportsRecovery, let peerChallenge, !ended { try write(.receipt(peerChallenge, received)) }
         default: throw LinkError.invalidFrame
         }
     }
 
     private func connected() {
         ready = true
+        established = true
+        awaitingResume = false
+        manual = false
+        attempts = 0
+        expiry?.cancel()
         timer?.cancel()
         listener?.cancel()
         listener = nil
-        emit(.connected)
+        if supportsRecovery { watchConnection() }
+        if isRecovering {
+            isRecovering = false
+            onRecoveryChange?(false)
+        } else { emit(.connected) }
     }
 
     private func emit(_ event: Event) {
         if case .dropped = output.yield(event) { finish("Event buffer full") }
     }
 
-    public func close() { finish("Closed") }
+    private func acknowledge(_ count: Int) throws {
+        guard count >= acknowledged, count <= sent else { throw LinkError.invalidFrame }
+        outbox.removeFirst(count - acknowledged)
+        acknowledged = count
+    }
+
+    private func watchConnection() {
+        lastSeen = .now
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                guard let self, self.ready, !self.ended, let peer = self.peerChallenge else { return }
+                if self.lastSeen.duration(to: .now) >= .seconds(12) {
+                    self.lost("Heartbeat timed out")
+                    return
+                }
+                do { try self.write(.heartbeat(peer)) } catch { self.lost("Heartbeat failed") }
+            }
+        }
+    }
+
+    /// Interrupt this socket without leaving the session, for diagnostics.
+    public func simulateInterruption() {
+        if ready && supportsRecovery { lost("Simulated interruption") }
+    }
+
+    private func lost(_ reason: String) {
+        guard !ended else { return }
+        guard established, supportsRecovery else { finish(reason); return }
+        generation += 1
+        heartbeat?.cancel()
+        timer?.cancel()
+        retry?.cancel()
+        socket?.cancel()
+        socket = nil
+        browser?.cancel()
+        browser = nil
+        listener?.cancel()
+        listener = nil
+        ready = false
+        if !isRecovering {
+            // Keep the same rendezvous name even if a resume handshake is interrupted.
+            if recoveryName == nil { recoveryName = (advertising ? challenge : peerChallenge)?.uuidString }
+            isRecovering = true
+            let window = recoveryWindow
+            expiry = Task { [weak self] in
+                do { try await Task.sleep(for: window) } catch { return }
+                self?.finish("Recovery window expired")
+            }
+            onRecoveryChange?(true)
+        }
+        awaitingResume = false
+        peerChallenge = nil
+        challenge = UUID()
+        let delay = min(4, 1 << min(attempts, 2))
+        attempts += 1
+        retry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !self.ended, self.isRecovering else { return }
+            self.started = false
+            do {
+                if self.advertising { try self.listen() } else { try self.connect() }
+            } catch { self.lost("Retry failed") }
+        }
+    }
+
+    public func close() {
+        if ready, supportsRecovery, let peerChallenge, let socket {
+            // Flush the final encrypted leave marker before cancelling the stream.
+            try? write(.goodbye(peerChallenge))
+            self.socket = nil
+            socket.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                        completion: .contentProcessed { _ in socket.cancel() })
+        }
+        finish("Closed")
+    }
 
     private func finish(_ reason: String) {
         guard !ended else { return }
         Logger(subsystem: "StitchRelay", category: "Nearby").info("Closed: \(reason, privacy: .public)")
         ended = true
+        generation += 1
+        ready = false
+        isRecovering = false
+        heartbeat?.cancel()
+        retry?.cancel()
+        expiry?.cancel()
+        outbox.removeAll()
         offer = nil
         invitation = nil
         reply = nil

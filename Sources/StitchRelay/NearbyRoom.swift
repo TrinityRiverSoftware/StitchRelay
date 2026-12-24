@@ -15,7 +15,7 @@ public enum RoomError: Error, Equatable {
 @MainActor public final class NearbyRoom<Value: Codable & Sendable>: ObservableObject {
     private enum Packet: Codable, Sendable {
         case enter(String)
-        case roster(Room, [RoomPlayer], UUID?)
+        case roster(Room, [RoomPlayer], UUID?, Set<UUID>?)
         case ready(Bool)
         case submit(UUID, Value)
         case deliver(UUID, UUID, Value)
@@ -31,6 +31,7 @@ public enum RoomError: Error, Equatable {
     @Published public private(set) var status = ""
     @Published public private(set) var inviting = false
     @Published public private(set) var joining = false
+    @Published public private(set) var reconnecting: Set<UUID> = []
     public private(set) var playerID: UUID?
     public var onMessage: ((UUID, Value) -> Void)?
     private var identity: DeviceIdentity?
@@ -43,7 +44,7 @@ public enum RoomError: Error, Equatable {
 
     public var isHost: Bool { room != nil && room?.host == playerID }
     public var canStart: Bool {
-        isHost && round == nil && !inviting && players.count >= 2 && players.allSatisfy(\.ready)
+        isHost && reconnecting.isEmpty && round == nil && !inviting && players.count >= 2 && players.allSatisfy(\.ready)
     }
 
     private static func name(_ input: String) throws -> String {
@@ -118,8 +119,15 @@ public enum RoomError: Error, Equatable {
     private func observe(_ link: Link) {
         let id = link.roomID
         links[id] = link
+        link.onRecoveryChange = { [weak self, weak link] recovering in
+            guard let self, self.links[id] === link, self.players.contains(where: { $0.id == id }) else { return }
+            if recovering { self.reconnecting.insert(id) }
+            else { self.reconnecting.remove(id) }
+            self.status = self.round == nil ? "In lobby" : "Round in progress"
+            if self.isHost { self.sync() }
+        }
         link.onProgress = { [weak self] text in
-            guard let self, self.links[id] != nil else { return }
+            guard let self, self.links[id]?.isRecovering == false else { return }
             self.status = text
         }
         link.onApprovalRequested = { [weak self] code in
@@ -174,7 +182,7 @@ public enum RoomError: Error, Equatable {
             }
         } else {
             switch packet {
-            case .roster(let info, let members, let token):
+            case .roster(let info, let members, let token, let interrupted):
                 guard (2...8).contains(info.capacity), members.count <= info.capacity,
                       members.first?.id == info.host, members.contains(where: { $0.id == id }),
                       Set(members.map(\.id)).count == members.count,
@@ -184,6 +192,8 @@ public enum RoomError: Error, Equatable {
                 verificationCode = nil
                 room = info
                 players = members
+                reconnecting = (interrupted ?? []).subtracting([id])
+                if links[id]?.isRecovering == true { reconnecting.insert(id) }
                 round = token
                 status = token == nil ? "In lobby" : "Round in progress"
             case .deliver(let token, let sender, let value):
@@ -201,7 +211,7 @@ public enum RoomError: Error, Equatable {
     }
 
     private func sync() {
-        if let room { broadcast(.roster(room, players, round)) }
+        if let room { broadcast(.roster(room, players, round, reconnecting)) }
     }
 
     public func setReady(_ value: Bool) throws {
@@ -264,6 +274,7 @@ public enum RoomError: Error, Equatable {
     private func drop(_ id: UUID, reason: String) {
         guard let link = links.removeValue(forKey: id) else { return }
         link.close()
+        reconnecting.remove(id)
         if !isHost { leave() }
         else if pending == id { clearInvitation() }
         else {
@@ -274,7 +285,15 @@ public enum RoomError: Error, Equatable {
         status = reason
     }
 
+    /// Drop the selected guest connection to exercise the transport recovery path.
+    public func simulateInterruption(for id: UUID) throws {
+        guard let link = links[id], players.contains(where: { $0.id == id }),
+              link.pairedChannel != nil else { throw RoomError.unavailable }
+        link.simulateInterruption()
+    }
+
     public func leave() {
+        reconnecting.removeAll()
         clearInvitation()
         for link in links.values { link.close() }
         links.removeAll()
