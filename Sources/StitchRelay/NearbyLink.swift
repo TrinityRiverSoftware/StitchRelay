@@ -1,0 +1,188 @@
+import Foundation
+import Network
+
+/// A single, ordered, encrypted TCP connection for one paired room.
+/// Retain the link until close(). Create a new link after disconnection.
+@MainActor public final class NearbyLink<Value: Codable & Sendable> {
+    public enum Event: Sendable {
+        case listening, connected, received(Value), closed(String)
+    }
+
+    public enum LinkError: Error { case unavailable, oversized, invalidFrame }
+
+    public let events: AsyncStream<Event>
+    private let output: AsyncStream<Event>.Continuation
+    private let channel: PairedChannel
+    private let challenge = UUID()
+    private var peerChallenge: UUID?
+    private var listener: NWListener?
+    private var socket: NWConnection?
+    private var timer: Task<Void, Never>?
+    private var started = false
+    private var ended = false
+    private var ready = false
+    private var sent = 0
+    private var received = 0
+    private let queue = DispatchQueue(label: "StitchRelay.Nearby")
+    private var service: String { "_stitchrelay._tcp" }
+    private var name: String { channel.roomID.uuidString }
+    var port: NWEndpoint.Port? { listener?.port }
+
+    private enum Frame: Codable {
+        case hello(UUID)
+        case confirm(UUID)
+        case payload(UUID, Int, Value)
+    }
+
+    public init(channel: PairedChannel) {
+        self.channel = channel
+        (events, output) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(128))
+        output.onTermination = { [weak self] _ in Task { @MainActor in self?.close() } }
+    }
+
+    /// Guest advertises while displaying the reply code.
+    public func listen() throws { try listen(advertise: true) }
+
+    func listen(advertise: Bool) throws {
+        guard !started, !ended else { throw LinkError.unavailable }
+        let server = try NWListener(using: .tcp)
+        started = true
+        listener = server
+        if advertise { server.service = .init(name: name, type: service) }
+        server.newConnectionHandler = { [weak self] connection in
+            Task { @MainActor in
+                guard let self, !self.ended, self.socket == nil else { connection.cancel(); return }
+                self.attach(connection)
+            }
+        }
+        server.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor in
+                guard let self, self.listener != nil else { return }
+                switch state {
+                case .ready: self.emit(.listening)
+                case .failed(let error): self.finish(error.localizedDescription)
+                default: break
+                }
+            }
+        }
+        server.start(queue: queue)
+        timeout(seconds: 300)
+    }
+
+    /// Host resolves the guest's Bonjour service after accepting the reply.
+    public func connect() throws {
+        try connect(to: .service(name: name, type: service, domain: "local.", interface: nil))
+    }
+
+    func connect(to endpoint: NWEndpoint) throws {
+        guard !started, !ended else { throw LinkError.unavailable }
+        started = true
+        attach(NWConnection(to: endpoint, using: .tcp))
+    }
+
+    private func timeout(seconds: Int) {
+        timer?.cancel()
+        timer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.finish("Connection timed out. Check local network access and pair again.")
+        }
+    }
+
+    private func attach(_ connection: NWConnection) {
+        socket = connection
+        timeout(seconds: 30)
+        connection.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor in
+                guard let self, !self.ended else { return }
+                switch state {
+                case .ready:
+                    do {
+                        try self.write(.hello(self.challenge))
+                        self.read(4, header: true)
+                    } catch { self.finish("Handshake failed") }
+                case .failed(let error): self.finish(error.localizedDescription)
+                default: break
+                }
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    public func send(_ value: Value) throws {
+        guard ready, !ended, let peerChallenge else { throw LinkError.unavailable }
+        try write(.payload(peerChallenge, sent, value))
+        sent += 1
+    }
+
+    private func write(_ frame: Frame) throws {
+        guard let socket else { throw LinkError.unavailable }
+        let bytes = try channel.seal(frame)
+        guard bytes.count <= 65536 else { throw LinkError.oversized }
+        var size = UInt32(bytes.count).bigEndian
+        let packet = withUnsafeBytes(of: &size) { Data($0) } + bytes
+        socket.send(content: packet, completion: .contentProcessed { [weak self] error in
+            if let error { Task { @MainActor in self?.finish(error.localizedDescription) } }
+        })
+    }
+
+    private func read(_ count: Int, header: Bool) {
+        socket?.receive(minimumIncompleteLength: count, maximumLength: count) {
+            [weak self] bytes, _, complete, error in
+            Task { @MainActor in
+                guard let self, !self.ended else { return }
+                guard let bytes, bytes.count == count else {
+                    self.finish(error?.localizedDescription ?? "Peer disconnected")
+                    return
+                }
+                do {
+                    if header {
+                        let size = bytes.reduce(0) { $0 * 256 + Int($1) }
+                        guard (1...65536).contains(size) else { throw LinkError.invalidFrame }
+                        self.read(size, header: false)
+                    } else {
+                        try self.accept(self.channel.open(bytes, as: Frame.self))
+                        self.read(4, header: true)
+                    }
+                    if complete { self.finish("Peer disconnected") }
+                } catch { self.finish("Invalid or unauthenticated packet") }
+            }
+        }
+    }
+
+    private func accept(_ frame: Frame) throws {
+        switch frame {
+        case .hello(let nonce) where peerChallenge == nil:
+            peerChallenge = nonce
+            try write(.confirm(nonce))
+        case .confirm(let nonce) where !ready && peerChallenge != nil && nonce == challenge:
+            ready = true
+            timer?.cancel()
+            listener?.cancel()
+            listener = nil
+            emit(.connected)
+        case .payload(let nonce, let sequence, let value)
+            where ready && nonce == challenge && sequence == received:
+            received += 1
+            emit(.received(value))
+        default: throw LinkError.invalidFrame
+        }
+    }
+
+    private func emit(_ event: Event) {
+        if case .dropped = output.yield(event) { finish("Event buffer full") }
+    }
+
+    public func close() { finish("Closed") }
+
+    private func finish(_ reason: String) {
+        guard !ended else { return }
+        ended = true
+        timer?.cancel()
+        listener?.cancel()
+        listener = nil
+        socket?.cancel()
+        socket = nil
+        output.yield(.closed(reason))
+        output.finish()
+    }
+}
