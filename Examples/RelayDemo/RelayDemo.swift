@@ -8,9 +8,10 @@ struct RelayDemo: App {
     var body: some Scene {
         WindowGroup {
             TabView {
-                Dashboard().tabItem { Label("Room", systemImage: "person.2") }
+                Dashboard().tabItem { Label("Local", systemImage: "person.2") }
                 Demos().tabItem { Label("Demos", systemImage: "gamecontroller") }
                 PairView().tabItem { Label("Pair", systemImage: "qrcode") }
+                LobbyView().tabItem { Label("Lobby", systemImage: "person.3") }
                 Monitor().tabItem { Label("Monitor", systemImage: "waveform.path.ecg") }
             }
             .environmentObject(lab)
@@ -113,7 +114,7 @@ private struct Demos: View {
                 Picker("Demo", selection: $selected) {
                     ForEach(demos.indices, id: \.self) { Text(demos[$0]).tag($0) }
                 }
-                if !lab.online { Text("Open a local room in the Room tab to play.") }
+                if !lab.online { Text("Open a local room in the Local tab to play.") }
                 if lab.busy { ProgressView("In progress") }
                 Section {
                     if selected != 0 {
@@ -368,13 +369,14 @@ private struct PairView: View {
         }
     }
 
-    func qr(_ url: URL) -> UIImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(url.absoluteString.utf8)
-        guard let image = filter.outputImage,
-              let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
-        return UIImage(cgImage: cg)
-    }
+}
+
+private func qr(_ url: URL) -> UIImage? {
+    let filter = CIFilter.qrCodeGenerator()
+    filter.message = Data(url.absoluteString.utf8)
+    guard let image = filter.outputImage,
+          let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
+    return UIImage(cgImage: cg)
 }
 
 private struct Scanner: UIViewControllerRepresentable {
@@ -406,5 +408,190 @@ private struct Scanner: UIViewControllerRepresentable {
                 }
             }
         }
+    }
+}
+
+private struct LobbyView: View {
+    @StateObject private var lobby = NearbyRoom<Int>()
+    @State private var name = ""
+    @State private var capacity = 4
+    @State private var manual = false
+    @State private var scanning = false
+    @State private var input = ""
+    @State private var scanned: String?
+    @State private var failure: String?
+    @State private var rolls: [UUID: Int] = [:]
+    @State private var currentRound: UUID?
+    @State private var submitted: UUID?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !lobby.status.isEmpty { Text(lobby.status).font(.headline) }
+                if let failure { Text(failure).foregroundStyle(.red) }
+                if let room = lobby.room {
+                    roster(room)
+                    if lobby.round != nil { game }
+                    else { controls(room) }
+                } else if lobby.joining {
+                    Section("Joining") {
+                        ProgressView()
+                        if let code = lobby.verificationCode {
+                            Text("Verification code · \(code)").monospaced()
+                        }
+                    }
+                } else { setup }
+                if lobby.room != nil || lobby.joining {
+                    Button(lobby.isHost ? "Close room for everyone" : "Leave room", role: .destructive) {
+                        lobby.leave()
+                        failure = nil
+                    }
+                }
+            }
+            .navigationTitle("Lobby")
+            .onAppear {
+                let room = lobby
+                let scores = $rolls
+                let active = $currentRound
+                room.onMessage = { [weak room] sender, roll in
+                    guard let round = room?.round, (1...6).contains(roll) else { return }
+                    if active.wrappedValue != round {
+                        scores.wrappedValue = [:]
+                        active.wrappedValue = round
+                    }
+                    if scores.wrappedValue[sender] == nil { scores.wrappedValue[sender] = roll }
+                }
+            }
+            .sheet(isPresented: $scanning, onDismiss: {
+                if let scanned { join(scanned); self.scanned = nil }
+            }) {
+                Scanner { value in
+                    scanned = value
+                    scanning = false
+                    if value == nil { failure = "Scan failed. Paste the invitation instead." }
+                }
+            }
+        }
+    }
+
+    private var setup: some View {
+        Group {
+            Section("Your player name") {
+                TextField("1–24 characters", text: $name)
+            }
+            Section("Host a dice game") {
+                Stepper("Seats including you · \(capacity)", value: $capacity, in: 2...8)
+                Button("Create room") {
+                    perform { try lobby.host(identity: identity(), name: name, capacity: capacity) }
+                }.disabled(name.isEmpty)
+            }
+            Section("Join a room on the same Wi-Fi") {
+                Button("Scan lobby invitation") {
+                    Task {
+                        if DataScannerViewController.isSupported,
+                           await AVCaptureDevice.requestAccess(for: .video),
+                           DataScannerViewController.isAvailable {
+                            scanning = true
+                        } else { failure = "Camera unavailable. Paste an invitation." }
+                    }
+                }.disabled(name.isEmpty)
+                TextField("Paste lobby link", text: $input)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Join with link") { join(input) }.disabled(input.isEmpty || name.isEmpty)
+            }
+        }
+    }
+
+    private func roster(_ room: Room) -> some View {
+        Section("Players · \(lobby.players.count) of \(room.capacity)") {
+            ForEach(lobby.players) { player in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(player.name + (player.id == lobby.playerID ? " (you)" : ""))
+                        Text(player.id == room.host ? "Host" : "Guest").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let round = lobby.round {
+                        Text(round == currentRound ? rolls[player.id].map(String.init) ?? "Waiting" : "Waiting")
+                    } else {
+                        Text(player.ready ? "Ready" : "Waiting").foregroundStyle(player.ready ? Color.teal : .secondary)
+                    }
+                }
+                .swipeActions {
+                    if lobby.isHost && player.id != room.host {
+                        Button("Remove", role: .destructive) { perform { try lobby.remove(player.id) } }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func controls(_ room: Room) -> some View {
+        if lobby.isHost && lobby.players.count < room.capacity {
+            Section("Invite one player at a time") {
+                if let code = lobby.approvalCode {
+                    Text("Compare with the guest · \(code)").monospaced()
+                    Button("Accept player") { perform { try lobby.decide(allow: true) } }
+                    Button("Decline", role: .destructive) { perform { try lobby.decide(allow: false) } }
+                } else if lobby.inviting {
+                    if let url = lobby.invitation, let image = qr(url) {
+                        Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
+                            .padding(20).background(.white).frame(maxWidth: 350)
+                        ShareLink(item: url.absoluteString)
+                    } else { ProgressView() }
+                    Button("Cancel invitation") { lobby.cancelInvitation() }
+                } else {
+                    Toggle("Approve guest before joining", isOn: $manual)
+                    Button("Invite next player") {
+                        perform { try lobby.invite(approval: manual ? .manual : .automatic) }
+                    }
+                }
+            }
+        }
+        Section {
+            let ready = lobby.players.first(where: { $0.id == lobby.playerID })?.ready == true
+            Button(ready ? "Mark not ready" : "Ready up") { perform { try lobby.setReady(!ready) } }
+            if lobby.isHost {
+                Button("Start round") { perform { try lobby.startRound() } }.disabled(!lobby.canStart)
+            }
+        } footer: {
+            Text("At least two players must join and everyone must be ready. Finish or cancel any open invitation first.")
+        }
+    }
+
+    private var game: some View {
+        Section("High roll wins") {
+            if currentRound == lobby.round, rolls.count == lobby.players.count, let highest = rolls.values.max() {
+                let winners = lobby.players.filter { rolls[$0.id] == highest }.map(\.name)
+                Text((winners.count == 1 ? "Winner · " : "Tie · ") + winners.joined(separator: ", ")).font(.headline)
+            } else {
+                Button("Roll once") {
+                    perform {
+                        try lobby.send(Int.random(in: 1...6))
+                        submitted = lobby.round
+                    }
+                }.disabled(submitted == lobby.round)
+            }
+            if lobby.isHost { Button("Return everyone to lobby") { perform { try lobby.endRound() } } }
+        }
+    }
+
+    private func identity() throws -> DeviceIdentity {
+        try .persistent(service: "dev.stitchrelay.demo")
+    }
+
+    private func join(_ text: String) {
+        perform {
+            guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw PairingError.invalidCode
+            }
+            try lobby.join(url, identity: identity(), name: name)
+            input = ""
+        }
+    }
+
+    private func perform(_ operation: () throws -> Void) {
+        failure = nil
+        do { try operation() } catch { failure = String(describing: error) }
     }
 }

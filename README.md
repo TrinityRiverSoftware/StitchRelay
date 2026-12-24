@@ -6,14 +6,46 @@ StitchRelay is an experimental Swift 6 package for local multiplayer sessions an
 
 Open [RelayDemo.xcodeproj](Examples/RelayDemo/RelayDemo.xcodeproj) in Xcode and run the iOS app on an iPhone simulator or device. No account or server is needed.
 
-1. In **Room**, tap each seat to mark both players ready. Readiness is optional.
+1. In **Local**, tap each seat to mark both players ready. Readiness is optional.
 2. In **Demos**, play tic-tac-toe by alternating turns on one screen. Switch to dice, counter, chat or checklist to send actions as either player.
 3. In **Monitor**, add 500 ms of delay and enable **Drop next action**. Return to the board and tap an empty square twice, waiting for the delay between taps. The first attempt leaves the board unchanged. The second places the mark. Inspect the event log for both outcomes.
-4. Disconnect in **Room** and reopen. The app creates a fresh room and temporary keys. Demo state and counters live in memory across room changes. Restart the app to clear them.
+4. Disconnect in **Local** and reopen. The app creates a fresh room and temporary keys. Demo state and counters live in memory across room changes. Restart the app to clear them.
 
 Each action travels through LocalRelay between two seats in the same process. The shared display updates after the receiving seat decrypts the action. Delivery time includes simulated delay and local processing. The monitor keeps 100 events and omits chat content. The separate **Pair** tab runs an independent two-device match. Monitor controls affect only the single-device demos.
 
 Run `swift test` from the repository root to exercise the library and Lab model. The example model is a test dependency and is excluded from the StitchRelay library product.
+
+## Multiplayer rooms · 0.5.0
+
+Open **Lobby** on two to eight devices on the same local network. Enter a player name on each. The host selects the total number of seats and taps **Create room**, then **Invite next player**. Each guest scans a fresh code in Lobby. The Pair tab uses separate two-player invitations.
+
+1. Optionally enable host approval before creating an invitation. Compare codes and approve the guest.
+2. Tap **Ready up** on every device, including the host. With at least two players and no pending invitation, the host can start without filling every seat.
+3. Each player rolls once. The highest roll wins and ties are shown. The host can return everyone to the lobby.
+4. Swipe left on a guest to remove them. A departure during a round returns everyone to the lobby and clears readiness. Closing the host ends the room.
+
+### Using NearbyRoom
+
+Hold one instance per device on the main actor. Use the same Codable and Sendable game message type on each device.
+
+```swift
+let lobby = NearbyRoom<Int>()
+let identity = try DeviceIdentity.persistent(service: "com.example.game")
+lobby.onMessage = { sender, roll in print(sender, roll) }
+
+// Host only. Observe lobby.invitation and display the URL when published.
+try lobby.host(identity: identity, name: "Sam", capacity: 4)
+try lobby.invite()
+
+// On a guest instead, call try lobby.join(url, identity: identity, name: "Jo").
+// Once admitted, each participant calls try lobby.setReady(true).
+// The host calls try lobby.startRound() when lobby.canStart is true.
+// During the round, try lobby.send(6) sends a roll to everyone.
+```
+
+Observe the published roster, round ID and connection status. For manual admission, use `invite(approval: .manual)`, compare `approvalCode` with the guest’s `verificationCode`, then call `decide(allow:)`. Cancel unused invitations with `cancelInvitation()`. Call `leave()` before discarding the room.
+
+Every guest has an encrypted connection to the host. The host reads and forwards game messages in order to all participants, including the sender. The host assigns sender IDs from the connection. Player names are display labels and can repeat. A device identity can occupy only one seat. Messages are limited to 32 KiB of encoded JSON. Game rules and fair play remain the app’s responsibility. The sample uses client-generated rolls. There is no automatic reconnection, host migration or offline storage.
 
 ## Integrate a game
 
