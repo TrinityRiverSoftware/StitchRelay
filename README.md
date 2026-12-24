@@ -2,7 +2,35 @@
 
 StitchRelay is an experimental Swift 6 package for local multiplayer sessions and QR-paired games over a shared network. It supports iOS 16+ and macOS 13+. Nearby play requires a local network that permits Bonjour and peer traffic. Internet relaying is not included.
 
-## SwiftUI components · 0.8.0
+## Install
+
+Requires Swift 6, iOS 16+ or macOS 13+. The package has no external dependencies. It is distributed under the [MIT license](LICENSE). This pre-1.0 release has not had an independent security audit. Review the [security notes](SECURITY.md) before sharing data.
+
+Open the repository as a local Swift package in Xcode or choose **Add Local** in your app’s package dependencies. Link **StitchRelay** for the core API. Add **StitchRelayUI** only if you want the SwiftUI components.
+
+Once the 0.9.0 tag is available on the remote, use the following Swift Package Manager declarations for the GitHub release.
+
+```swift
+// Package dependencies
+.package(url: "https://github.com/TrinityRiverSoftware/StitchRelay.git", exact: "0.9.0")
+
+// Target dependencies
+.product(name: "StitchRelay", package: "StitchRelay"),
+.product(name: "StitchRelayUI", package: "StitchRelay")
+```
+
+| Goal | Start here |
+| --- | --- |
+| Try the sample without signing in | [StitchRelay Lab](#try-stitchrelay-lab) |
+| Simulate local messages | [LocalRelay](#integrate-a-game) |
+| Pair two devices | [NearbyLink](#pairing-on-two-devices) |
+| Host a game with 2–8 players | [NearbyRoom](#multiplayer-rooms) |
+| Retain data after relaunch | [SyncedStore](#persistent-synchronization) |
+| Build an invitation screen | [StitchRelayUI](#swiftui-components) |
+
+Use **Product → Build Documentation** in Xcode or run `Scripts/check-docs.sh`. Read the [core guide](Sources/StitchRelay/StitchRelay.docc/GettingStarted.md), [lifecycle guide](Sources/StitchRelay/StitchRelay.docc/Lifecycle.md) and [UI guide](Sources/StitchRelayUI/StitchRelayUI.docc/StitchRelayUI.md). See the [changelog](CHANGELOG.md) and [contributor instructions](CONTRIBUTING.md).
+
+## SwiftUI components
 
 Add **StitchRelay** and **StitchRelayUI** to your app target in Xcode. The core product remains independent of SwiftUI. The optional UI product supports iOS 16+ and macOS 13+. Camera scanning uses VisionKit on supported iOS devices. Mac and Catalyst apps use pasted links.
 
@@ -71,7 +99,7 @@ Each action travels through LocalRelay between two seats in the same process. Th
 
 Run `swift test` from the repository root to exercise the library and Lab model. The example model is a test dependency and is excluded from the StitchRelay library product.
 
-## Persistent synchronization · 0.7.0
+## Persistent synchronization
 
 Use **Sync** for a two-device saved game and checklist. **Pair** and **Lobby** still manage live games in memory. Sync uses its own invitation and never automatically imports another game.
 
@@ -177,7 +205,7 @@ RelayTransport creates and joins rooms. LocalRelay serializes membership changes
 
 The game owns turn order, authorization, validation and state. A successful send queues a message for current peers without echoing to the sender. It provides no receipt. Local streams use unbounded memory buffers for small test messages. Avoid high-frequency traffic.
 
-## Format and roadmap
+## Local message format
 
 Room JSON contains id and host UUIDs and integer capacity. Session handles stay local. Message JSON contains version (1), id, roomID, sender (UUIDs) and payload (base64 JSON bytes). Decode rejects unsupported versions. Use a Codable enum to distinguish different game events.
 

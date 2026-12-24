@@ -1,9 +1,11 @@
 import Foundation
 
+/// Room membership, transport and message-version errors.
 public enum RelayError: Error, Equatable {
     case invalidCapacity, roomFull, unknownRoom, disconnected, unsupportedVersion
 }
 
+/// Room identity, host seat and total capacity including the host.
 public struct Room: Codable, Sendable, Equatable {
     public let id: UUID
     public let host: UUID
@@ -15,6 +17,7 @@ public struct Room: Codable, Sendable, Equatable {
     }
 }
 
+/// A versioned envelope containing a JSON payload, sender and room identifiers.
 public struct Message: Codable, Sendable, Equatable {
     public let version: Int
     public let id: UUID
@@ -36,11 +39,13 @@ public struct Message: Codable, Sendable, Equatable {
     }
 }
 
+/// Creates and joins sessions by room ID. LocalRelay is the in-process implementation.
 public protocol RelayTransport: Sendable {
     func create(capacity: Int) async throws -> Session
     func join(_ id: UUID) async throws -> Session
 }
 
+/// One participant’s send and receive interface. Keep one reader for the stream.
 public struct Session: Sendable {
     public let room: Room
     public let playerID: UUID
@@ -58,9 +63,11 @@ public struct Session: Sendable {
         self.disconnect = disconnect
     }
 
+    /// Encodes and transmits one value. Success does not guarantee remote processing.
     public func send<T: Encodable & Sendable>(_ value: T) async throws {
         try await transmit(Message(roomID: room.id, sender: playerID, value: value))
     }
 
+    /// Disconnects this seat. A local host leaving closes its room.
     public func leave() async { await disconnect() }
 }
