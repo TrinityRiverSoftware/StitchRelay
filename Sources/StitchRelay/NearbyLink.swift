@@ -41,6 +41,8 @@ import OSLog
     private var acknowledged = 0
     private var outbox: [Data] = []
     private var awaitingResume = false
+    // Durable replicas open a fresh stream and reconcile disk records after loss.
+    var resumeStream = true
     var recoveryWindow: Duration = .seconds(60)
     private var peerChallenge: UUID?
     /// Optional setup updates for presenting connection progress without exposing pairing data.
@@ -405,7 +407,7 @@ import OSLog
 
     private func lost(_ reason: String) {
         guard !ended else { return }
-        guard established, supportsRecovery else { finish(reason); return }
+        guard established, supportsRecovery, resumeStream else { finish(reason); return }
         generation += 1
         heartbeat?.cancel()
         timer?.cancel()

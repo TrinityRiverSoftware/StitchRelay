@@ -107,11 +107,14 @@ public actor HostInvitation {
 public struct PairedChannel: Sendable {
     public let roomID: UUID
     public let peerKey: Data
+    let archive: PairingArchive
     private let sending: SymmetricKey
     private let receiving: SymmetricKey
 
     fileprivate init(device: DeviceIdentity, offer: Code, peer: Data, hosting: Bool) throws {
         guard peer != device.publicKey else { throw PairingError.wrongPeer }
+        archive = PairingArchive(room: offer.room, nonce: offer.nonce, expires: offer.expires,
+                                 peer: peer, hosting: hosting)
         roomID = offer.room
         peerKey = peer
         let secret = try device.key.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: peer))
@@ -177,5 +180,26 @@ struct ScanOffer {
         guard Date().timeIntervalSince1970 < Double(offer.expires) else { throw PairingError.expired }
         let peer = try ChaChaPoly.open(.init(combined: packet), using: key)
         return try PairedChannel(device: device, offer: offer, peer: peer, hosting: true)
+    }
+}
+
+// Persist the original key agreement context, never the invitation token or traffic keys.
+struct PairingArchive: Codable {
+    let room: UUID
+    let nonce: UUID
+    let expires: Int
+    let peer: Data
+    let hosting: Bool
+
+    func restore(using device: DeviceIdentity) throws -> PairedChannel {
+        let code = Code(room: room, nonce: nonce, expires: expires, host: hosting ? device.publicKey : peer)
+        return try PairedChannel(device: device, offer: code, peer: peer, hosting: hosting)
+    }
+}
+
+extension DeviceIdentity {
+    var storageKey: SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: key.rawRepresentation),
+                               info: Data("StitchRelay/store/v1".utf8), outputByteCount: 32)
     }
 }
