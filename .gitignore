@@ -3,3 +3,6 @@
 DerivedData/
 xcuserdata/
 .DS_Store
+
+# Xcode regenerates the demo workspace locally.
+Examples/RelayDemo/RelayDemo.xcodeproj/project.xcworkspace/

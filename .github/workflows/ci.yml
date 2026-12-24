@@ -1,0 +1,43 @@
+name: Swift checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['[0-9]*']
+  workflow_dispatch:
+    inputs:
+      bonjour:
+        description: Run local multicast integration tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Test library and QR components
+        env:
+          STITCH_BONJOUR_TEST: ${{ inputs.bonjour && '1' || '0' }}
+        run: swift test
+      - name: Check release compilation
+        run: swift build -c release
+      - name: Build unsigned iOS demo
+        run: |
+          xcodebuild -project Examples/RelayDemo/RelayDemo.xcodeproj \
+            -scheme RelayDemo -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/Lab" CODE_SIGNING_ALLOWED=NO build
+      - name: Validate DocC links
+        run: Scripts/check-docs.sh "$RUNNER_TEMP/DocC"
