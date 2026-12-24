@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import OSLog
 
@@ -13,7 +14,16 @@ import OSLog
 
     public let events: AsyncStream<Event>
     private let output: AsyncStream<Event>.Continuation
-    private let channel: PairedChannel
+    private var channel: PairedChannel?
+    private var offer: ScanOffer?
+    private var reply: Data?
+    private var manual = false
+    private var pending = false
+    public let roomID: UUID
+    public private(set) var invitation: URL?
+    public private(set) var verificationCode: String?
+    public var onApprovalRequested: ((String) -> Void)?
+    public var pairedChannel: PairedChannel? { ready ? channel : nil }
     private let challenge = UUID()
     private var peerChallenge: UUID?
     /// Optional setup updates for presenting connection progress without exposing pairing data.
@@ -47,7 +57,7 @@ import OSLog
     private var received = 0
     private let queue = DispatchQueue(label: "StitchRelay.Nearby")
     private var service: String { "_stitchrelay._tcp" }
-    private var name: String { channel.roomID.uuidString }
+    private var name: String { roomID.uuidString }
     var port: NWEndpoint.Port? { listener?.port }
 
     private enum Frame: Codable {
@@ -56,22 +66,58 @@ import OSLog
         case payload(UUID, Int, Value)
     }
 
-    public init(channel: PairedChannel) {
+    public convenience init(channel: PairedChannel) {
+        self.init(roomID: channel.roomID, channel: channel)
+    }
+
+    private init(roomID: UUID, channel: PairedChannel?) {
+        self.roomID = roomID
         self.channel = channel
         (events, output) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(128))
         output.onTermination = { [weak self] _ in Task { @MainActor in self?.close() } }
     }
 
-    /// Guest advertises while displaying the reply code.
+    /// Call listen() and wait for .listening before displaying invitation.
+    public static func host(identity: DeviceIdentity, approval: PairingApproval = .automatic) throws -> NearbyLink {
+        let offer = try ScanOffer(device: identity, room: UUID(), approval: approval)
+        let link = NearbyLink(roomID: offer.room, channel: nil)
+        link.offer = offer
+        link.invitation = offer.url
+        link.manual = approval == .manual
+        return link
+    }
+
+    /// Call connect() on the returned guest link.
+    public static func join(_ invitation: URL, identity: DeviceIdentity) throws -> NearbyLink {
+        let (channel, packet) = try ScanOffer.respond(invitation, device: identity)
+        let link = NearbyLink(channel: channel)
+        link.reply = packet
+        link.verificationCode = fingerprint(identity.publicKey)
+        return link
+    }
+
+    private static func fingerprint(_ key: Data) -> String {
+        SHA256.hash(data: key).prefix(4).map { String(format: "%02X", $0) }.joined()
+    }
+
+    public func decide(allow: Bool) throws {
+        guard pending, !ended, let peerChallenge else { throw LinkError.unavailable }
+        pending = false
+        guard allow else { finish("Join request declined"); return }
+        try write(.confirm(peerChallenge))
+        connected()
+    }
+
+    /// Advertise the host for one scan or the guest for mutual verification.
     public func listen() throws { try listen(advertise: true) }
 
     func listen(advertise: Bool) throws {
-        guard !started, !ended else { throw LinkError.unavailable }
+        guard !started, !ended, reply == nil else { throw LinkError.unavailable }
         let server = try NWListener(using: parameters)
         started = true
         listener = server
         if advertise {
-            progress("Publishing the guest room on Bonjour…")
+            progress("Publishing the room on Bonjour…")
             server.service = .init(name: name, type: service)
             server.serviceRegistrationUpdateHandler = { [weak self] change in
                 guard case .add(let endpoint) = change,
@@ -107,11 +153,11 @@ import OSLog
         timeout(seconds: 300)
     }
 
-    /// Host resolves the guest's Bonjour service after accepting the reply.
+    /// Resolve the other participant’s advertised service.
     public func connect() throws {
-        guard !started, !ended else { throw LinkError.unavailable }
+        guard !started, !ended, offer == nil else { throw LinkError.unavailable }
         started = true
-        progress("Looking for the guest on the local network…")
+        progress("Looking for the other player on the local network…")
         let search = NWBrowser(for: .bonjour(type: service, domain: nil), using: parameters)
         browser = search
         search.stateUpdateHandler = { [weak self] state in
@@ -141,7 +187,7 @@ import OSLog
     }
 
     func connect(to endpoint: NWEndpoint) throws {
-        guard !started, !ended else { throw LinkError.unavailable }
+        guard !started, !ended, offer == nil else { throw LinkError.unavailable }
         started = true
         attach(NWConnection(to: endpoint, using: .tcp))
     }
@@ -167,7 +213,12 @@ import OSLog
                 case .ready:
                     self.progress("TCP connected. Confirming pairing keys…")
                     do {
-                        try self.write(.hello(self.challenge))
+                        if let reply = self.reply {
+                            try self.sendPacket(reply)
+                            self.reply = nil
+                            self.timeout(seconds: 90)
+                        }
+                        if self.channel != nil { try self.write(.hello(self.challenge)) }
                         self.read(4, header: true)
                     } catch { self.finish("Handshake failed") }
                 case .failed(let error): self.finish(error.localizedDescription)
@@ -185,8 +236,12 @@ import OSLog
     }
 
     private func write(_ frame: Frame) throws {
+        guard let channel else { throw LinkError.unavailable }
+        try sendPacket(channel.seal(frame))
+    }
+
+    private func sendPacket(_ bytes: Data) throws {
         guard let socket else { throw LinkError.unavailable }
-        let bytes = try channel.seal(frame)
         guard bytes.count <= 65536 else { throw LinkError.oversized }
         var size = UInt32(bytes.count).bigEndian
         let packet = withUnsafeBytes(of: &size) { Data($0) } + bytes
@@ -210,7 +265,14 @@ import OSLog
                         guard (1...65536).contains(size) else { throw LinkError.invalidFrame }
                         self.read(size, header: false)
                     } else {
-                        try self.accept(self.channel.open(bytes, as: Frame.self))
+                        if let offer = self.offer {
+                            self.channel = try offer.accept(bytes)
+                            self.offer = nil
+                            self.invitation = nil
+                            try self.write(.hello(self.challenge))
+                        } else if let channel = self.channel {
+                            try self.accept(channel.open(bytes, as: Frame.self))
+                        } else { throw LinkError.invalidFrame }
                         self.read(4, header: true)
                     }
                     if complete { self.finish("Peer disconnected") }
@@ -223,19 +285,28 @@ import OSLog
         switch frame {
         case .hello(let nonce) where peerChallenge == nil:
             peerChallenge = nonce
-            try write(.confirm(nonce))
-        case .confirm(let nonce) where !ready && peerChallenge != nil && nonce == challenge:
-            ready = true
-            timer?.cancel()
-            listener?.cancel()
-            listener = nil
-            emit(.connected)
+            if !manual { try write(.confirm(nonce)) }
+        case .confirm(let nonce) where !ready && !pending && peerChallenge != nil && nonce == challenge:
+            if manual, let channel {
+                pending = true
+                timeout(seconds: 60)
+                progress("Waiting for host approval…")
+                onApprovalRequested?(Self.fingerprint(channel.peerKey))
+            } else { connected() }
         case .payload(let nonce, let sequence, let value)
             where ready && nonce == challenge && sequence == received:
             received += 1
             emit(.received(value))
         default: throw LinkError.invalidFrame
         }
+    }
+
+    private func connected() {
+        ready = true
+        timer?.cancel()
+        listener?.cancel()
+        listener = nil
+        emit(.connected)
     }
 
     private func emit(_ event: Event) {
@@ -248,6 +319,9 @@ import OSLog
         guard !ended else { return }
         Logger(subsystem: "StitchRelay", category: "Nearby").info("Closed: \(reason, privacy: .public)")
         ended = true
+        offer = nil
+        invitation = nil
+        reply = nil
         browser?.cancel()
         browser = nil
         timer?.cancel()

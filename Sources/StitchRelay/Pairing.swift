@@ -134,3 +134,48 @@ public struct PairedChannel: Sendable {
         return try JSONDecoder().decode(type, from: bytes)
     }
 }
+
+public enum PairingApproval: Sendable {
+    case automatic, manual
+}
+
+/// Only the opaque room ID is advertised. The QR fragment stays out of Bonjour.
+struct ScanOffer {
+    static let prefix = "stitchrelay://v2/join#"
+    let room: UUID
+    let url: URL
+    let approval: PairingApproval
+    private let device: DeviceIdentity
+    private let offer: Code
+    private let key: SymmetricKey
+
+    init(device: DeviceIdentity, room: UUID, approval: PairingApproval) throws {
+        self.device = device
+        self.room = room
+        self.approval = approval
+        offer = Code(room: room, nonce: UUID(), expires: Int(Date().timeIntervalSince1970) + 300,
+                     host: device.publicKey)
+        key = SymmetricKey(size: .bits256)
+        let token = key.withUnsafeBytes { Data($0).base64EncodedString() }
+        let body = try JSONEncoder().encode(offer).base64EncodedString()
+        guard let link = URL(string: Self.prefix + body + "." + token) else { throw PairingError.invalidCode }
+        url = link
+    }
+
+    static func respond(_ url: URL, device: DeviceIdentity) throws -> (PairedChannel, Data) {
+        let raw = url.absoluteString
+        guard raw.utf8.count <= 1024, raw.hasPrefix(prefix) else { throw PairingError.invalidCode }
+        let parts = raw.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, let secret = Data(base64Encoded: String(parts[1])), secret.count == 32,
+              let link = URL(string: "stitchrelay://v1/invite#" + parts[0]) else { throw PairingError.invalidCode }
+        let result = try device.respond(to: link)
+        let packet = try ChaChaPoly.seal(device.publicKey, using: SymmetricKey(data: secret))
+        return (result.channel, packet.combined)
+    }
+
+    func accept(_ packet: Data) throws -> PairedChannel {
+        guard Date().timeIntervalSince1970 < Double(offer.expires) else { throw PairingError.expired }
+        let peer = try ChaChaPoly.open(.init(combined: packet), using: key)
+        return try PairedChannel(device: device, offer: offer, peer: peer, hosting: true)
+    }
+}

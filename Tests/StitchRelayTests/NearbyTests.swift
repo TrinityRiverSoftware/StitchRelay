@@ -46,3 +46,14 @@ private func exerciseLink(bonjour: Bool) async throws {
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["STITCH_BONJOUR_TEST"] == "1"))
 func bonjourRoundTrip() async throws { try await exerciseLink(bonjour: true) }
+
+@Test @MainActor func oneScanInvitation() throws {
+    let device = DeviceIdentity()
+    let host = try NearbyLink<Int>.host(identity: device)
+    let url = try #require(host.invitation)
+    #expect(throws: PairingError.wrongPeer) { try NearbyLink<Int>.join(url, identity: device) }
+    #expect(throws: NearbyLink<Int>.LinkError.self) { try host.decide(allow: true) }
+    host.close()
+    #expect(host.invitation == nil)
+    #expect(throws: NearbyLink<Int>.LinkError.self) { try host.listen() }
+}

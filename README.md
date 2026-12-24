@@ -1,4 +1,4 @@
-# StitchRelay 0.4.0
+# StitchRelay
 
 StitchRelay is an experimental Swift 6 package for local multiplayer sessions and QR-paired games over a shared network. It supports iOS 16+ and macOS 13+. Nearby play requires a local network that permits Bonjour and peer traffic. Internet relaying is not included.
 
@@ -50,15 +50,40 @@ Room JSON contains id and host UUIDs and integer capacity. Session handles stay 
 
 ## Pairing on two devices
 
-Install the signed demo on two iPhones on the same Wi-Fi with clocks set automatically. Allow Camera and Local Network access when prompted. Open Pair on both. Create an invitation on the host. Scan it on the guest, then scan the guest reply on the host. Check that the room IDs match. You can also share and paste each link through a trusted channel. The custom links are parsed inside the app. They do not auto-launch it.
+Install the updated demo on both iPhones. Use the same Wi-Fi and automatic clock settings. Open **Pair** on both devices and allow Camera and Local Network access when prompted. The host chooses a mode and taps **Create invitation**. The guest taps **Scan invitation**.
 
-The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. After both peers confirm their keys, the board appears. The host plays X first. The guest plays O. Only the host can start a rematch after a win or draw. Leaving closes the socket. The guest reply appears after Bonjour publishes the room. Keep both apps open during setup. If the connection times out, check the last step shown on each screen.
+- **Automatic** (default) — scan once and the game starts. Anyone who obtains the invitation and can reach the host can join first. Keep the QR and link private.
+- **Host approval** — scan once, compare the guest verification code on both screens and tap **Allow player** or **Decline**. Declining closes the room. Create a fresh invitation to try again.
+- **Mutual verification** — the guest shows a reply QR for the host to scan. This also works with the original two-scan flow.
+
+The QR appears once the advertising device has published its room. Share and paste links only through trusted channels. The custom links are parsed inside the app and do not auto-launch it.
+
+The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. After both peers confirm their keys, the board appears. The host plays X first. The guest plays O. Only the host can start a rematch after a win or draw. Leaving closes the socket. Keep both apps open during setup. If the connection times out, check the last step shown on each screen.
 
 - **Publishing or looking for a room** — check Local Network access for both apps, use the same Wi-Fi and avoid networks with client isolation.
 - **Opening TCP connection** — the service was discovered but the endpoint has not connected.
 - **Confirming pairing keys** — TCP connected but the encrypted exchange did not finish.
 
-After both scans, restart the guest connection first, then retry on the host. Retry keeps the pairing in memory and starts a fresh game. Resetting either app clears that pairing.
+After a connected match drops, retry on the guest first, then the host. If initial setup fails, reset and create a fresh invitation. Retry keeps the pairing in memory and starts a fresh game. Resetting either app clears that pairing.
+
+### One scan
+
+Run these steps on the main actor. Each device uses its own Keychain identity. Keep the link alive and consume its events as described below.
+
+```swift
+// Host
+let host = try NearbyLink<Int>.host(identity: identity)
+try host.listen()
+// Show host.invitation only after receiving .listening.
+
+// Guest, after scanning the URL
+let guest = try NearbyLink<Int>.join(scannedURL, identity: identity)
+try guest.connect()
+```
+
+For manual approval pass `approval: .manual` to `host`. Set `host.onApprovalRequested` before listening. Compare the callback code with `guest.verificationCode` and call `try host.decide(allow: true)` or `try host.decide(allow: false)`. Approval times out after 60 seconds. The QR contains a random single-use key that protects the guest public key during setup. Only the room UUID is advertised through Bonjour.
+
+### Two scans
 
 ```swift
 let host = try DeviceIdentity.persistent(service: "com.example.game")
@@ -76,7 +101,7 @@ Trust depends on scanning the intended player's screen or using an authenticated
 
 ## NearbyLink
 
-Add `NSLocalNetworkUsageDescription` and the `_stitchrelay._tcp` entry in `NSBonjourServices` to your app, as shown in [Info.plist](Examples/RelayDemo/Info.plist). Add camera usage text if scanning QR codes. The guest listens before displaying the reply. The host connects after accepting it. Use the same Codable and Sendable type on both devices.
+Add `NSLocalNetworkUsageDescription` and the `_stitchrelay._tcp` entry in `NSBonjourServices` to your app, as shown in [Info.plist](Examples/RelayDemo/Info.plist). Add camera usage text if scanning QR codes. For one scan the host listens and the guest connects. For two scans the guest listens and the host connects after accepting the reply. The following example starts a link from an already paired channel. Use the same Codable and Sendable type on both devices.
 
 ```swift
 @MainActor
@@ -89,7 +114,7 @@ func start(channel: PairedChannel, hosting: Bool) throws -> NearbyLink<Int> {
 
 Keep the link alive and consume its `events` stream from one task. Wait for `.connected` before calling `try link.send(4)`. Handle `.received(let square)` and `.closed(let reason)`. Call `close()` when leaving. See [NearbyMatch](Examples/RelayDemo/Model/Lab.swift) for a full example.
 
-The guest advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the guest slot during negotiation, so another local client can interrupt setup. Automatic reconnection and offline queues are not provided.
+The listening device advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the listener slot during negotiation, so another local client can interrupt setup. Automatic reconnection and offline queues are not provided.
 
 Run `STITCH_BONJOUR_TEST=1 swift test` to include Bonjour discovery, a full game, a rematch and disconnect checks on one Mac. Physical-device testing also exercises camera permissions, local network privacy and the Wi-Fi access point.
 

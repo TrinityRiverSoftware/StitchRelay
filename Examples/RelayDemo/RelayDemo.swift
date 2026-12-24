@@ -191,7 +191,12 @@ private struct PairView: View {
     @StateObject private var match = NearbyMatch()
     @State private var invite: HostInvitation?
     @State private var code: URL?
-    @State private var channel: PairedChannel?
+    enum Mode: String, CaseIterable {
+        case automatic = "Automatic · one scan"
+        case manual = "Host approval · one scan"
+        case mutual = "Mutual verification · two scans"
+    }
+    @State private var mode = Mode.automatic
     @State private var input = ""
     @State private var scanning = false
     @State private var scannedLink: String?
@@ -201,7 +206,7 @@ private struct PairView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    if channel != nil {
+                    if match.activeRoom != nil {
                         Text(match.status).font(.headline)
                         if !match.connected {
                             Text("Allow Local Network on both devices and keep Pair open on the same Wi-Fi. Guest Wi-Fi may isolate players.")
@@ -213,32 +218,56 @@ private struct PairView: View {
                             }
                         }
                     }
-                    if let code, !match.connected, !match.ended, invite != nil || match.published {
-                        Text(invite == nil ? "Show this reply to the host." : "Have the guest scan this code within five minutes.")
+                    if let code = match.invitation ?? code, !match.connected, !match.ended, invite != nil || match.published {
+                        Text(invite == nil && match.invitation == nil ? "Show this reply to the host." : "Have the guest scan within five minutes. Keep this invitation private.")
                         if let image = qr(code) {
                             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
                                 .padding(20).background(.white).frame(maxWidth: 350)
                         }
                         ShareLink(item: code.absoluteString)
                     }
-                    if let channel {
-                        Text(channel.roomID.uuidString).font(.caption.monospaced())
+                    if let room = match.activeRoom {
                         if match.connected {
                             nearbyBoard
                         } else if match.ended {
-                            Text("Retry on the guest first, then the host. This starts a new game.")
-                            Button("Retry connection") {
-                                match.start(channel, host: invite != nil)
-                            }.buttonStyle(.borderedProminent)
+                            if let channel = match.retryChannel {
+                                Text("Retry on the guest first, then the host. This starts a new game.")
+                                Button("Retry connection") {
+                                    match.start(channel, host: match.seat == 0)
+                                }.buttonStyle(.borderedProminent)
+                            } else {
+                                Text("Reset and create a fresh invitation.")
+                            }
+                        } else if let code = match.approvalCode {
+                            Text("Check that the guest sees this code")
+                            Text(code).font(.title.monospaced().bold())
+                            HStack {
+                                Button("Decline", role: .destructive) { match.decide(false) }
+                                Button("Allow player") { match.decide(true) }.buttonStyle(.borderedProminent)
+                            }
                         } else {
+                            if let code = match.guestCode {
+                                Text("Your verification code").font(.caption)
+                                Text(code).font(.title.monospaced().bold())
+                            }
                             ProgressView()
-                            Button("Restart connection") { match.start(channel, host: invite != nil) }
+                            if let channel = match.retryChannel {
+                                Button("Restart connection") { match.start(channel, host: match.seat == 0) }
+                            }
                         }
+                        Text(room.uuidString).font(.caption.monospaced())
                     } else {
                         if invite == nil {
                             Text("Connect both devices to the same Wi-Fi and allow local network access.").foregroundStyle(.secondary)
+                            Picker("Host mode", selection: $mode) {
+                                ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }
                             Button("Create invitation") {
-                                process { 
+                                process {
+                                    guard mode == .mutual else {
+                                        try match.create(identity(), approval: mode == .manual ? .manual : .automatic)
+                                        return
+                                    }
                                     let offer = try identity().invite(roomID: UUID())
                                     invite = offer
                                     code = offer.link
@@ -259,7 +288,7 @@ private struct PairView: View {
                         Button("Use link") { receive(input) }.disabled(input.isEmpty)
                     }
                     if let error { Text(error).foregroundStyle(.red) }
-                    Button(match.connected ? "Leave match" : "Reset") { match.reset(); code = nil; invite = nil; channel = nil; error = nil; input = "" }
+                    Button(match.connected ? "Leave match" : "Reset") { match.reset(); code = nil; invite = nil; error = nil; input = "" }
                 }.padding()
             }
             .navigationTitle("Pair players")
@@ -322,16 +351,18 @@ private struct PairView: View {
                 do {
                     let accepted = try await invite.accept(url)
                     guard self.invite === invite else { return }
-                    channel = accepted
                     match.start(accepted, host: true)
                     code = nil
                 } catch { self.error = String(describing: error) }
             }
         } else {
             process {
+                if url.host == "v2" {
+                    try match.join(url, identity: identity())
+                    return
+                }
                 let result = try identity().respond(to: url)
                 code = result.reply
-                channel = result.channel
                 match.start(result.channel, host: false)
             }
         }

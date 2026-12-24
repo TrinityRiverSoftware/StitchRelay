@@ -115,3 +115,34 @@ import StitchRelay
         try await waitForMatch { guest.ended }
     }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["STITCH_BONJOUR_TEST"] == "1"),
+      arguments: ["automatic", "approve", "decline"])
+@MainActor func oneScanMatch(_ mode: String) async throws {
+    let host = NearbyMatch(), guest = NearbyMatch()
+    defer { host.reset(); guest.reset() }
+    try host.create(DeviceIdentity(), approval: mode == "automatic" ? .automatic : .manual)
+    try await waitForMatch { host.invitation != nil }
+    let url = try #require(host.invitation)
+    try guest.join(url, identity: DeviceIdentity())
+    if mode != "automatic" {
+        try await waitForMatch { host.approvalCode != nil }
+        #expect(host.approvalCode == guest.guestCode)
+        #expect(!host.connected && !guest.connected)
+        host.send(.play(4))
+        #expect(host.board.cells[4].isEmpty)
+        host.decide(mode == "approve")
+        if mode == "decline" {
+            try await waitForMatch { host.ended && guest.ended }
+            #expect(host.retryChannel == nil && guest.retryChannel == nil)
+            return
+        }
+    }
+    try await waitForMatch { host.connected && guest.connected }
+    #expect(host.activeRoom == guest.activeRoom)
+    #expect(host.invitation == nil && host.approvalCode == nil)
+    host.send(.play(4))
+    try await waitForMatch { guest.board.cells[4] == "X" }
+    guest.send(.play(0))
+    try await waitForMatch { host.board.cells[0] == "O" }
+}

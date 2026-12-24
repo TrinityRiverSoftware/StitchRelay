@@ -175,11 +175,42 @@ enum MatchMove: Codable, Sendable {
     private var link: NearbyLink<MatchMove>?
     private var reader: Task<Void, Never>?
 
+    @Published var approvalCode: String?
+    @Published var guestCode: String?
+    @Published var invitation: URL?
+    @Published var activeRoom: UUID?
+    private(set) var retryChannel: PairedChannel?
+
+    func create(_ identity: DeviceIdentity, approval: PairingApproval) throws {
+        let host = try NearbyLink<MatchMove>.host(identity: identity, approval: approval)
+        run(host, host: true, listen: true)
+    }
+
+    func join(_ url: URL, identity: DeviceIdentity) throws {
+        let guest = try NearbyLink<MatchMove>.join(url, identity: identity)
+        run(guest, host: false, listen: false)
+        guestCode = guest.verificationCode
+    }
+
+    func decide(_ allow: Bool) {
+        approvalCode = nil
+        do { try link?.decide(allow: allow) } catch { link?.close() }
+    }
+
     func start(_ channel: PairedChannel, host: Bool) {
+        run(NearbyLink<MatchMove>(channel: channel), host: host, listen: !host)
+        retryChannel = channel
+    }
+
+    private func run(_ transport: NearbyLink<MatchMove>, host: Bool, listen: Bool) {
         reset()
         seat = host ? 0 : 1
         status = host ? "Connecting to guest…" : "Waiting for the host to scan…"
-        let transport = NearbyLink<MatchMove>(channel: channel)
+        activeRoom = transport.roomID
+        transport.onApprovalRequested = { [weak self] code in
+            self?.invitation = nil
+            self?.approvalCode = code
+        }
         link = transport
         transport.onProgress = { [weak self] message in self?.status = message }
         reader = Task { [weak self] in
@@ -188,13 +219,18 @@ enum MatchMove: Codable, Sendable {
                 switch event {
                 case .listening:
                     self.published = true
-                    self.status = "Room published. Waiting for the host to connect…"
+                    self.invitation = transport.invitation
+                    self.status = host ? "Ready for a guest to scan" : "Room published. Waiting for the host to connect…"
                 case .connected:
+                    self.invitation = nil
+                    self.retryChannel = transport.pairedChannel
                     self.connected = true
                     self.status = host ? "Connected · You play X" : "Connected · You play O"
                 case .received(let move):
                     if !self.apply(move, by: 1 - self.seat) { transport.close() }
                 case .closed(let reason):
+                    self.invitation = nil
+                    self.approvalCode = nil
                     self.status = reason
                     self.connected = false
                     self.ended = true
@@ -202,7 +238,7 @@ enum MatchMove: Codable, Sendable {
             }
         }
         do {
-            if host { try transport.connect() } else { try transport.listen() }
+            if listen { try transport.listen() } else { try transport.connect() }
         } catch {
             link = nil
             transport.close()
@@ -235,6 +271,11 @@ enum MatchMove: Codable, Sendable {
     }
 
     func reset() {
+        activeRoom = nil
+        retryChannel = nil
+        approvalCode = nil
+        guestCode = nil
+        invitation = nil
         reader?.cancel()
         reader = nil
         link?.close()
