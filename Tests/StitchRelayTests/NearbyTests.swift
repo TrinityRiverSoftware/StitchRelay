@@ -57,3 +57,30 @@ func bonjourRoundTrip() async throws { try await exerciseLink(bonjour: true) }
     #expect(host.invitation == nil)
     #expect(throws: NearbyLink<Int>.LinkError.self) { try host.listen() }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["STITCH_BONJOUR_TEST"] == "1"))
+@MainActor func mismatchedSessionKindsDoNotConnect() async throws {
+    let host = try NearbyLink<Int>.host(identity: .init())
+    let url = try #require(host.invitation)
+    let guest = try NearbyLink<Int>.join(url, identity: .init())
+    defer { host.close(); guest.close() }
+    host.purpose = .sync
+    guest.purpose = .room
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(10))
+        host.close()
+        guest.close()
+    }
+    defer { watchdog.cancel() }
+    try host.listen()
+    try guest.connect()
+    var rejected = false
+    for await event in host.events {
+        switch event {
+        case .connected, .received: Issue.record("Admitted a peer for another session kind")
+        case .closed(let reason): rejected = reason.contains("Invalid")
+        case .listening: break
+        }
+    }
+    #expect(rejected)
+}

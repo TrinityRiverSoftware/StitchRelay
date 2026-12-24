@@ -6,12 +6,14 @@ import OSLog
 /// An ordered, encrypted session for one paired room.
 /// Retain the link until close(). Create a new link after disconnection.
 @MainActor public final class NearbyLink<Value: Codable & Sendable> {
+    /// Stream events for first connection, incoming values and terminal closure.
     public enum Event: Sendable {
         case listening, connected, received(Value), closed(String)
     }
 
     public enum LinkError: Error { case unavailable, oversized, invalidFrame, queueFull }
 
+    /// Consume once from one task. Keep that reader running during recovery.
     public let events: AsyncStream<Event>
     private let output: AsyncStream<Event>.Continuation
     private var channel: PairedChannel?
@@ -20,9 +22,17 @@ import OSLog
     private var manual = false
     private var pending = false
     public let roomID: UUID
+    /// A private single-use host URL. Display it only after the listening event.
     public private(set) var invitation: URL?
     public private(set) var verificationCode: String?
+    /// Compare this code with the guest before calling decide(allow:).
     public var onApprovalRequested: ((String) -> Void)?
+    // The room must still reserve this identity while its socket is offline.
+    var admittedPeerKey: Data? { established && !ended ? channel?.peerKey : nil }
+
+    enum Purpose: String, Codable { case pair, room, sync }
+    var purpose: Purpose = .pair
+
     public var pairedChannel: PairedChannel? { ready ? channel : nil }
     /// Called on interruption and again when ordered delivery resumes.
     public var onRecoveryChange: ((Bool) -> Void)?
@@ -58,7 +68,7 @@ import OSLog
     private func progress(_ message: String) {
         guard !ended, !ready else { return }
         stage = message
-        Logger(subsystem: "StitchRelay", category: "Nearby").info("\(message, privacy: .public)")
+        Logger(subsystem: "StitchRelay", category: "Nearby").info("\(message, privacy: .private)")
         onProgress?(message)
     }
 
@@ -80,7 +90,7 @@ import OSLog
     var port: NWEndpoint.Port? { listener?.port }
 
     private enum Frame: Codable {
-        case hello(UUID, recovery: Bool?)
+        case hello(UUID, recovery: Bool?, purpose: Purpose?)
         case resume(UUID, Int)
         case receipt(UUID, Int)
         case heartbeat(UUID)
@@ -123,6 +133,7 @@ import OSLog
         SHA256.hash(data: key).prefix(4).map { String(format: "%02X", $0) }.joined()
     }
 
+    /// Resolve the pending request. Declining ends the link.
     public func decide(allow: Bool) throws {
         guard pending, !ended, let peerChallenge else { throw LinkError.unavailable }
         pending = false
@@ -247,7 +258,7 @@ import OSLog
                             self.reply = nil
                             self.timeout(seconds: 90)
                         }
-                        if self.channel != nil { try self.write(.hello(self.challenge, recovery: self.supportsRecovery)) }
+                        if self.channel != nil { try self.write(.hello(self.challenge, recovery: self.supportsRecovery, purpose: self.purpose)) }
                         self.read(4, header: true)
                     } catch { self.finish("Handshake failed") }
                 case .failed(let error): self.lost(error.localizedDescription)
@@ -258,6 +269,7 @@ import OSLog
         connection.start(queue: queue)
     }
 
+    /// Queues a value for the peer. Handle queueFull while waiting for receipts.
     public func send(_ value: Value) throws {
         guard !ended, ready || isRecovering, let channel else { throw LinkError.unavailable }
         guard outbox.count < 64 else { throw LinkError.queueFull }
@@ -305,7 +317,7 @@ import OSLog
                             self.channel = try offer.accept(bytes)
                             self.offer = nil
                             self.invitation = nil
-                            try self.write(.hello(self.challenge, recovery: self.supportsRecovery))
+                            try self.write(.hello(self.challenge, recovery: self.supportsRecovery, purpose: self.purpose))
                         } else if let channel = self.channel {
                             try self.accept(channel.open(bytes, as: Frame.self))
                         } else { throw LinkError.invalidFrame }
@@ -320,7 +332,9 @@ import OSLog
     private func accept(_ frame: Frame) throws {
         lastSeen = .now
         switch frame {
-        case .hello(let nonce, let recover) where peerChallenge == nil:
+        case .hello(let nonce, let recover, let remotePurpose) where peerChallenge == nil:
+            // Older versions omit the purpose. Two current peers must agree before admission.
+            if let remotePurpose, remotePurpose != purpose { throw LinkError.invalidFrame }
             if established && recover != true { throw LinkError.invalidFrame }
             supportsRecovery = supportsRecovery && recover == true
             peerChallenge = nonce
@@ -445,6 +459,7 @@ import OSLog
         }
     }
 
+    /// Ends this session and cancels local retries. Create another link for a new game.
     public func close() {
         if ready, supportsRecovery, let peerChallenge, let socket {
             // Flush the final encrypted leave marker before cancelling the stream.
@@ -458,7 +473,7 @@ import OSLog
 
     private func finish(_ reason: String) {
         guard !ended else { return }
-        Logger(subsystem: "StitchRelay", category: "Nearby").info("Closed: \(reason, privacy: .public)")
+        Logger(subsystem: "StitchRelay", category: "Nearby").info("Closed: \(reason, privacy: .private)")
         ended = true
         generation += 1
         ready = false

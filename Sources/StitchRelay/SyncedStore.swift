@@ -2,12 +2,14 @@ import Foundation
 import Combine
 import CryptoKit
 
+/// Record size, format and pairing errors.
 public enum StoreError: Error, Equatable {
     case invalidKey, valueTooLarge, unsupportedVersion, invalidRecord, alreadyPaired, busy
 }
 
 /// A small two-device replica. Use one live instance per file and stable value types.
 @MainActor public final class SyncedStore<Value: Codable & Sendable>: ObservableObject {
+    /// Current state of the local replica and its network session.
     public enum State: Equatable, Sendable {
         case local, inviting, connecting, syncing, synced, paused, retrying, failed
     }
@@ -58,6 +60,7 @@ public enum StoreError: Error, Equatable {
     public var roomID: UUID? { disk.pairing?.room }
     public var isHost: Bool { disk.pairing?.hosting == true }
 
+    /// Opens an encrypted file or starts an empty collection. A different identity cannot open an existing snapshot.
     public init(file: URL, identity: DeviceIdentity) throws {
         self.file = file
         self.identity = identity
@@ -77,10 +80,12 @@ public enum StoreError: Error, Equatable {
         state = stored.pairing == nil ? .local : .paused
     }
 
+    /// Commits a value locally before scheduling delivery. Keys use 1–128 UTF-8 bytes and values use at most 32 KiB of JSON.
     public func set(_ value: Value, forKey key: String) throws {
         try edit(key, bytes: JSONEncoder().encode(value))
     }
 
+    /// Persists a deletion marker so a stale replica cannot revive an older edit.
     public func remove(_ key: String) throws { try edit(key, bytes: nil) }
 
     private func edit(_ key: String, bytes: Data?) throws {
@@ -121,9 +126,10 @@ public enum StoreError: Error, Equatable {
         try begin(host, listen: true)
     }
 
+    /// Pairs with one trusted store. Both devices exchange all records, including existing data.
     public func join(_ url: URL) throws {
         try checkAvailable()
-        guard url.absoluteString.hasPrefix(Self.prefix),
+        guard url.absoluteString.utf8.count <= 1024, url.absoluteString.hasPrefix(Self.prefix),
               let raw = URL(string: ScanOffer.prefix + url.absoluteString.dropFirst(Self.prefix.count))
         else { throw PairingError.invalidCode }
         try begin(Link.join(raw, identity: identity), listen: false)
@@ -134,6 +140,7 @@ public enum StoreError: Error, Equatable {
         guard link == nil else { throw StoreError.busy }
     }
 
+    /// Restores the saved channel and starts reconciliation if a pairing exists.
     public func resume() {
         guard link == nil, let pairing = disk.pairing else { return }
         retry?.cancel()
@@ -145,6 +152,7 @@ public enum StoreError: Error, Equatable {
     /// End the current socket without sending a leave marker. The durable replica retries.
     public func simulateInterruption() { link?.simulateInterruption() }
 
+    /// Stops network activity while preserving the pairing and local records.
     public func pause() {
         retry?.cancel()
         retry = nil
@@ -162,6 +170,7 @@ public enum StoreError: Error, Equatable {
     }
 
     private func begin(_ transport: Link, listen: Bool) throws {
+        transport.purpose = .sync
         transport.resumeStream = false
         if listen { try transport.listen() } else { try transport.connect() }
         link = transport

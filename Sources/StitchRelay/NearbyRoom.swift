@@ -1,12 +1,14 @@
 import Combine
 import Foundation
 
+/// A seat with a display name and readiness. Use the ID, not the name, for game rules.
 public struct RoomPlayer: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public let name: String
     public fileprivate(set) var ready: Bool
 }
 
+/// Validation and lifecycle errors for multiplayer rooms.
 public enum RoomError: Error, Equatable {
     case invalidName, hostOnly, unavailable, notReady, invalidPlayer, payloadTooLarge
 }
@@ -33,6 +35,7 @@ public enum RoomError: Error, Equatable {
     @Published public private(set) var joining = false
     @Published public private(set) var reconnecting: Set<UUID> = []
     public private(set) var playerID: UUID?
+    /// Delivers host-ordered values to every participant, including the sender.
     public var onMessage: ((UUID, Value) -> Void)?
     private var identity: DeviceIdentity?
     private var links: [UUID: Link] = [:]
@@ -43,6 +46,7 @@ public enum RoomError: Error, Equatable {
     public init() {}
 
     public var isHost: Bool { room != nil && room?.host == playerID }
+    /// True for the host when everyone is ready, at least two seats are filled and no admission or recovery is pending.
     public var canStart: Bool {
         isHost && reconnecting.isEmpty && round == nil && !inviting && players.count >= 2 && players.allSatisfy(\.ready)
     }
@@ -54,6 +58,7 @@ public enum RoomError: Error, Equatable {
         return text
     }
 
+    /// Creates a host seat. Capacity includes the host and must be between 2 and 8.
     public func host(identity: DeviceIdentity, name: String, capacity: Int = 4) throws {
         guard room == nil, !joining else { throw RoomError.unavailable }
         guard (2...8).contains(capacity) else { throw RelayError.invalidCapacity }
@@ -66,11 +71,13 @@ public enum RoomError: Error, Equatable {
         status = "Room open"
     }
 
+    /// Publishes a single-use invitation for one available seat. Observe invitation for the URL.
     public func invite(approval: PairingApproval = .automatic) throws {
         guard isHost, let identity, let room else { throw RoomError.hostOnly }
         guard round == nil, !inviting else { throw RoomError.unavailable }
         guard players.count < room.capacity else { throw RelayError.roomFull }
         let link = try Link.host(identity: identity, approval: approval)
+        link.purpose = .room
         try link.listen()
         pending = link.roomID
         inviting = true
@@ -78,13 +85,15 @@ public enum RoomError: Error, Equatable {
         observe(link)
     }
 
+    /// Begins admission using a private lobby link. Observe room to know when admitted.
     public func join(_ url: URL, identity: DeviceIdentity, name: String) throws {
         guard room == nil, !joining else { throw RoomError.unavailable }
-        guard url.absoluteString.hasPrefix(Self.prefix),
+        guard url.absoluteString.utf8.count <= 1024, url.absoluteString.hasPrefix(Self.prefix),
               let raw = URL(string: ScanOffer.prefix + url.absoluteString.dropFirst(Self.prefix.count))
         else { throw PairingError.invalidCode }
         nickname = try Self.name(name)
         let link = try Link.join(raw, identity: identity)
+        link.purpose = .room
         try link.connect()
         playerID = link.roomID
         verificationCode = link.verificationCode
@@ -93,6 +102,7 @@ public enum RoomError: Error, Equatable {
         observe(link)
     }
 
+    /// Accepts or declines the current manual admission request.
     public func decide(allow: Bool) throws {
         guard isHost, let pending, let link = links[pending], approvalCode != nil else { throw RoomError.unavailable }
         if !allow { cancelInvitation(); return }
@@ -100,6 +110,7 @@ public enum RoomError: Error, Equatable {
         approvalCode = nil
     }
 
+    /// Stops waiting for a new guest without removing existing players.
     public func cancelInvitation() {
         guard let pending else { return }
         links.removeValue(forKey: pending)?.close()
@@ -164,7 +175,7 @@ public enum RoomError: Error, Equatable {
         if isHost, let room {
             if id == pending {
                 guard case .enter(let input) = packet, let key = links[id]?.pairedChannel?.peerKey,
-                      !links.contains(where: { $0.key != id && $0.value.pairedChannel?.peerKey == key })
+                      !links.contains(where: { $0.key != id && $0.value.admittedPeerKey == key })
                 else { throw RoomError.invalidPlayer }
                 let name = try Self.name(input)
                 clearInvitation()
@@ -184,7 +195,10 @@ public enum RoomError: Error, Equatable {
             switch packet {
             case .roster(let info, let members, let token, let interrupted):
                 guard (2...8).contains(info.capacity), members.count <= info.capacity,
-                      members.first?.id == info.host, members.contains(where: { $0.id == id }),
+                      members.first?.id == info.host, info.host != id,
+                      members.contains(where: { $0.id == id }),
+                      members.allSatisfy({ (try? Self.name($0.name)) == $0.name }),
+                      (interrupted ?? []).isSubset(of: Set(members.map(\.id))),
                       Set(members.map(\.id)).count == members.count,
                       room == nil || room == info else { throw RoomError.invalidPlayer }
                 timeout?.cancel()
@@ -214,6 +228,7 @@ public enum RoomError: Error, Equatable {
         if let room { broadcast(.roster(room, players, round, reconnecting)) }
     }
 
+    /// Updates this seat’s readiness before a round.
     public func setReady(_ value: Bool) throws {
         guard let id = playerID, room != nil, round == nil else { throw RoomError.unavailable }
         if isHost { try updateReady(id, value) }
@@ -226,6 +241,7 @@ public enum RoomError: Error, Equatable {
         sync()
     }
 
+    /// Starts a host-controlled round when canStart is true.
     public func startRound() throws {
         guard isHost else { throw RoomError.hostOnly }
         guard canStart else { throw RoomError.notReady }
@@ -234,6 +250,7 @@ public enum RoomError: Error, Equatable {
         sync()
     }
 
+    /// Ends the round and clears readiness for all participants.
     public func endRound() throws {
         guard isHost else { throw RoomError.hostOnly }
         guard round != nil else { throw RoomError.unavailable }
@@ -252,6 +269,7 @@ public enum RoomError: Error, Equatable {
         try link.send(packet)
     }
 
+    /// Submits a move for the current round. The JSON payload limit is 32 KiB.
     public func send(_ value: Value) throws {
         guard let round, let playerID else { throw RoomError.notReady }
         guard try JSONEncoder().encode(value).count <= 32768 else { throw RoomError.payloadTooLarge }
@@ -265,6 +283,7 @@ public enum RoomError: Error, Equatable {
         onMessage?(id, value)
     }
 
+    /// Removes a guest. A departure during a round returns the remaining players to the lobby.
     public func remove(_ id: UUID) throws {
         guard isHost else { throw RoomError.hostOnly }
         guard id != playerID, players.contains(where: { $0.id == id }) else { throw RoomError.invalidPlayer }
@@ -292,6 +311,7 @@ public enum RoomError: Error, Equatable {
         link.simulateInterruption()
     }
 
+    /// Leaves the room. When called by the host, all participants disconnect.
     public func leave() {
         reconnecting.removeAll()
         clearInvitation()

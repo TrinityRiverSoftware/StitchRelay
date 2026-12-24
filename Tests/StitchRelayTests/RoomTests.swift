@@ -106,3 +106,26 @@ private func waitForRoom(_ condition: () -> Bool) async throws {
     try host.endRound()
     try await waitForRoom { guest.round == nil && guest.players.allSatisfy { !$0.ready } }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["STITCH_BONJOUR_TEST"] == "1"))
+@MainActor func interruptedSeatRemainsReserved() async throws {
+    let host = NearbyRoom<Int>(), guest = NearbyRoom<Int>(), duplicate = NearbyRoom<Int>()
+    let identity = DeviceIdentity()
+    defer { host.leave(); guest.leave(); duplicate.leave() }
+    try host.host(identity: .init(), name: "Host")
+    try host.invite()
+    try await waitForRoom { host.invitation != nil }
+    try guest.join(try #require(host.invitation), identity: identity, name: "Guest")
+    try await waitForRoom { guest.room != nil }
+    let id = try #require(guest.playerID)
+    try host.invite()
+    try await waitForRoom { host.invitation != nil }
+    let next = try #require(host.invitation)
+    try host.simulateInterruption(for: id)
+    #expect(host.reconnecting.contains(id))
+    try duplicate.join(next, identity: identity, name: "Copy")
+    try await waitForRoom { !duplicate.joining && !host.inviting }
+    #expect(duplicate.room == nil && host.players.count == 2)
+    try await waitForRoom { host.reconnecting.isEmpty && guest.reconnecting.isEmpty }
+    #expect(guest.playerID == id && guest.players == host.players)
+}

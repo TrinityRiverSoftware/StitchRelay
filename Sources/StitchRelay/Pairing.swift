@@ -2,17 +2,21 @@ import CryptoKit
 import Foundation
 import Security
 
+/// Invitation validation, identity and Keychain failures.
 public enum PairingError: Error, Equatable {
     case invalidCode, expired, wrongPeer, consumed, keychain(OSStatus)
 }
 
+/// A device key for pairing. Reuse a persistent identity when reopening a saved replica.
 public struct DeviceIdentity: Sendable {
     fileprivate let key: Curve25519.KeyAgreement.PrivateKey
     public var publicKey: Data { key.publicKey.rawRepresentation }
 
+    /// Creates an ephemeral identity. It cannot reopen a file after losing this value.
     public init() { key = .init() }
     private init(bytes: Data) throws { key = try .init(rawRepresentation: bytes) }
 
+    /// Loads or creates a non-migrating Keychain identity for an app-specific service.
     public static func persistent(service: String) throws -> Self {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -39,10 +43,12 @@ public struct DeviceIdentity: Sendable {
         return device
     }
 
+    /// Starts mutual scanning. Show the returned link privately for up to five minutes.
     public func invite(roomID: UUID) throws -> HostInvitation {
         try HostInvitation(device: self, roomID: roomID)
     }
 
+    /// Validates a mutual-scan invitation and returns the guest reply and channel.
     public func respond(to link: URL) throws -> (reply: URL, channel: PairedChannel) {
         let offer = try Code.parse(link, kind: "invite")
         guard offer.guest == nil else { throw PairingError.invalidCode }
@@ -81,6 +87,7 @@ private struct Code: Codable, Sendable {
     }
 }
 
+/// Serializes acceptance so only one guest reply can consume the invitation.
 public actor HostInvitation {
     public nonisolated let link: URL
     private let offer: Code
@@ -93,6 +100,7 @@ public actor HostInvitation {
         link = try offer.link("invite")
     }
 
+    /// Checks the guest reply against this invitation and returns the host channel.
     public func accept(_ reply: URL) throws -> PairedChannel {
         guard !consumed else { throw PairingError.consumed }
         let code = try Code.parse(reply, kind: "reply")
@@ -104,6 +112,7 @@ public actor HostInvitation {
     }
 }
 
+/// Directional encryption for two paired devices. Use NearbyLink to order messages and manage replay.
 public struct PairedChannel: Sendable {
     public let roomID: UUID
     public let peerKey: Data
@@ -112,6 +121,7 @@ public struct PairedChannel: Sendable {
     private let receiving: SymmetricKey
 
     fileprivate init(device: DeviceIdentity, offer: Code, peer: Data, hosting: Bool) throws {
+        guard peer.count == 32 else { throw PairingError.invalidCode }
         guard peer != device.publicKey else { throw PairingError.wrongPeer }
         archive = PairingArchive(room: offer.room, nonce: offer.nonce, expires: offer.expires,
                                  peer: peer, hosting: hosting)
@@ -128,16 +138,19 @@ public struct PairedChannel: Sendable {
         receiving = derive(hosting ? "guest" : "host")
     }
 
+    /// Encodes a value as JSON and encrypts it for the paired peer.
     public func seal<T: Encodable>(_ value: T) throws -> Data {
         try ChaChaPoly.seal(JSONEncoder().encode(value), using: sending).combined
     }
 
+    /// Authenticates and decodes a packet from the peer. This method does not track prior packets.
     public func open<T: Decodable>(_ data: Data, as type: T.Type) throws -> T {
         let bytes = try ChaChaPoly.open(.init(combined: data), using: receiving)
         return try JSONDecoder().decode(type, from: bytes)
     }
 }
 
+/// Choose automatic entry or require the host to compare a code and decide.
 public enum PairingApproval: Sendable {
     case automatic, manual
 }
@@ -169,7 +182,7 @@ struct ScanOffer {
         let raw = url.absoluteString
         guard raw.utf8.count <= 1024, raw.hasPrefix(prefix) else { throw PairingError.invalidCode }
         let parts = raw.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 2, let secret = Data(base64Encoded: String(parts[1])), secret.count == 32,
+        guard parts.count == 2, !parts[0].isEmpty, let secret = Data(base64Encoded: String(parts[1])), secret.count == 32,
               let link = URL(string: "stitchrelay://v1/invite#" + parts[0]) else { throw PairingError.invalidCode }
         let result = try device.respond(to: link)
         let packet = try ChaChaPoly.seal(device.publicKey, using: SymmetricKey(data: secret))
@@ -177,6 +190,8 @@ struct ScanOffer {
     }
 
     func accept(_ packet: Data) throws -> PairedChannel {
+        // Combined ChaChaPoly box for a 32-byte public key (12-byte nonce and 16-byte tag).
+        guard packet.count == 60 else { throw PairingError.invalidCode }
         guard Date().timeIntervalSince1970 < Double(offer.expires) else { throw PairingError.expired }
         let peer = try ChaChaPoly.open(.init(combined: packet), using: key)
         return try PairedChannel(device: device, offer: offer, peer: peer, hosting: true)
