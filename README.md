@@ -2,6 +2,62 @@
 
 StitchRelay is an experimental Swift 6 package for local multiplayer sessions and QR-paired games over a shared network. It supports iOS 16+ and macOS 13+. Nearby play requires a local network that permits Bonjour and peer traffic. Internet relaying is not included.
 
+## SwiftUI components · 0.8.0
+
+Add **StitchRelay** and **StitchRelayUI** to your app target in Xcode. The core product remains independent of SwiftUI. The optional UI product supports iOS 16+ and macOS 13+. Camera scanning uses VisionKit on supported iOS devices. Mac and Catalyst apps use pasted links.
+
+| Component | Use |
+| --- | --- |
+| `RelayQRCode` | Display a high-contrast QR without a share action. |
+| `RelayInvitationView` | Display a private QR and optional system share button. Set `allowsSharing: false` to hide sharing. |
+| `RelayJoinView` | Accept a scan or pasted link for `.pairing`, `.reply`, `.room` or `.sync`. |
+| `RelayScannerView` | Present your own iOS camera sheet. The callback receives raw text or nil on cancellation. |
+| `RelayApprovalView` and `RelayVerificationCode` | Let the host and guest compare codes before accepting a join. |
+| `RelayStatusView` and `RelaySyncStatusView` | Display connection progress or observe a synced store. |
+| `RelayPlayerRow` and `RelayLobbyControls` | Show the roster, invite players, approve guests and start a round. |
+
+### Drop-in lobby example
+
+The parent owns the room, supplies a device identity and handles errors. This view lets a guest join an existing lobby or controls a room already created by the parent.
+
+```swift
+import SwiftUI
+import StitchRelay
+import StitchRelayUI
+
+struct GameLobby: View {
+    @ObservedObject var lobby: NearbyRoom<Int>
+    let identity: DeviceIdentity
+    let name: String
+    @State private var failure: String?
+
+    var body: some View {
+        List {
+            if let room = lobby.room {
+                ForEach(lobby.players) { player in
+                    RelayPlayerRow(player, in: room, localID: lobby.playerID,
+                                   reconnecting: lobby.reconnecting.contains(player.id))
+                }
+                RelayLobbyControls(lobby) { failure = String(describing: $0) }
+            } else if lobby.joining {
+                ProgressView(lobby.status)
+                if let code = lobby.verificationCode { RelayVerificationCode(code) }
+            } else {
+                RelayJoinView(.room) { url in
+                    do { try lobby.join(url, identity: identity, name: name) }
+                    catch { failure = String(describing: error) }
+                }
+            }
+            if let failure { Text(failure) }
+        }
+    }
+}
+```
+
+For a custom flow, show `RelayInvitationView(url)` when a link is published. Use `RelayJoinView(.sync) { url in … }` to receive a Sync link. The join view checks the route and hands off the URL after the camera closes. The core API validates the payload, expiration and peer identity. Treat invitations as secrets.
+
+Include `NSCameraUsageDescription` in the host app for scanning. If camera access is unavailable, return to link entry. Use `cameraEnabled: false` for a paste-only view. Nearby connections also require `NSLocalNetworkUsageDescription` and `NSBonjourServices` with `_stitchrelay._tcp`. See the [Lab project](Examples/RelayDemo/RelayDemo.xcodeproj) for the app settings.
+
 ## Try StitchRelay Lab
 
 Open [RelayDemo.xcodeproj](Examples/RelayDemo/RelayDemo.xcodeproj) in Xcode and run the iOS app on an iPhone simulator or device. No account or server is needed.

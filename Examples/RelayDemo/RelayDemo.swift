@@ -1,5 +1,6 @@
 import SwiftUI
 import StitchRelay
+import StitchRelayUI
 
 @main
 struct RelayDemo: App {
@@ -191,9 +192,6 @@ private struct Demos: View {
     }
 }
 
-import VisionKit
-import CoreImage.CIFilterBuiltins
-import AVFoundation
 
 private struct PairView: View {
     @StateObject private var match = NearbyMatch()
@@ -205,9 +203,6 @@ private struct PairView: View {
         case mutual = "Mutual verification · two scans"
     }
     @State private var mode = Mode.automatic
-    @State private var input = ""
-    @State private var scanning = false
-    @State private var scannedLink: String?
     @State private var error: String?
 
     var body: some View {
@@ -215,7 +210,7 @@ private struct PairView: View {
             ScrollView {
                 VStack(spacing: 18) {
                     if match.activeRoom != nil {
-                        Text(match.status).font(.headline)
+                        RelayStatusView(matchPhase, message: match.status).font(.headline)
                         if !match.connected {
                             Text("Allow Local Network on both devices and keep Pair open on the same Wi-Fi. Guest Wi-Fi may isolate players.")
                                 .font(.callout).foregroundStyle(.secondary)
@@ -228,11 +223,7 @@ private struct PairView: View {
                     }
                     if let code = match.invitation ?? code, !match.connected, !match.ended, invite != nil || match.published {
                         Text(invite == nil && match.invitation == nil ? "Show this reply to the host." : "Have the guest scan within five minutes. Keep this invitation private.")
-                        if let image = qr(code) {
-                            Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-                                .padding(20).background(.white).frame(maxWidth: 350)
-                        }
-                        ShareLink(item: code.absoluteString)
+                        RelayInvitationView(code)
                     }
                     if let room = match.activeRoom {
                         if match.connected {
@@ -252,16 +243,11 @@ private struct PairView: View {
                                 Text("Reset and create a fresh invitation.")
                             }
                         } else if let code = match.approvalCode {
-                            Text("Check that the guest sees this code")
-                            Text(code).font(.title.monospaced().bold())
-                            HStack {
-                                Button("Decline", role: .destructive) { match.decide(false) }
-                                Button("Allow player") { match.decide(true) }.buttonStyle(.borderedProminent)
-                            }
+                            RelayApprovalView(code: code, decide: match.decide)
                         } else {
                             if let code = match.guestCode {
                                 Text("Your verification code").font(.caption)
-                                Text(code).font(.title.monospaced().bold())
+                                RelayVerificationCode(code)
                             }
                             ProgressView()
                             if let channel = match.retryChannel {
@@ -287,37 +273,20 @@ private struct PairView: View {
                                 }
                             }.buttonStyle(.borderedProminent)
                         }
-                        Button(invite == nil ? "Scan invitation" : "Scan guest reply") {
-                            Task {
-                                if DataScannerViewController.isSupported,
-                                   await AVCaptureDevice.requestAccess(for: .video),
-                                   DataScannerViewController.isAvailable {
-                                    scanning = true
-                                } else { error = "Camera unavailable. Paste the code below." }
-                            }
-                        }
-                        TextField("Paste pairing link", text: $input)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
-                        Button("Use link") { receive(input) }.disabled(input.isEmpty)
+                        RelayJoinView(invite == nil ? .pairing : .reply, onJoin: receive)
                     }
                     if let error { Text(error).foregroundStyle(.red) }
-                    Button(match.connected ? "Leave match" : "Reset") { match.reset(); code = nil; invite = nil; error = nil; input = "" }
+                    Button(match.connected ? "Leave match" : "Reset") { match.reset(); code = nil; invite = nil; error = nil }
                 }.padding()
             }
             .navigationTitle("Pair players")
-            .sheet(isPresented: $scanning, onDismiss: {
-                if let scannedLink {
-                    self.scannedLink = nil
-                    receive(scannedLink)
-                }
-            }) {
-                Scanner { result in
-                    scannedLink = result
-                    if result == nil { error = "Scan failed. Paste the link instead." }
-                    scanning = false
-                }
-            }
         }
+    }
+
+    private var matchPhase: RelayStatusView.Phase {
+        if match.ended { return .idle }
+        if match.recovering { return .reconnecting }
+        return match.connected ? .connected : .connecting
     }
 
     @ViewBuilder private var nearbyBoard: some View {
@@ -352,12 +321,7 @@ private struct PairView: View {
         do { error = nil; try operation() } catch { self.error = String(describing: error) }
     }
 
-    func receive(_ text: String) {
-        guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            error = "Invalid pairing link"
-            return
-        }
-        input = ""
+    func receive(_ url: URL) {
         error = nil
         if let invite {
             Task {
@@ -383,54 +347,10 @@ private struct PairView: View {
 
 }
 
-private func qr(_ url: URL) -> UIImage? {
-    let filter = CIFilter.qrCodeGenerator()
-    filter.message = Data(url.absoluteString.utf8)
-    guard let image = filter.outputImage,
-          let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
-    return UIImage(cgImage: cg)
-}
-
-private struct Scanner: UIViewControllerRepresentable {
-    let receive: (String?) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(receive) }
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
-        scanner.delegate = context.coordinator
-        Task { @MainActor in
-            do { try scanner.startScanning() } catch { receive(nil) }
-        }
-        return scanner
-    }
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
-    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
-        scanner.stopScanning()
-    }
-
-    @MainActor final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        var receive: ((String?) -> Void)?
-        init(_ receive: @escaping (String?) -> Void) { self.receive = receive }
-        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
-            for case .barcode(let item) in items {
-                if let value = item.payloadStringValue {
-                    scanner.stopScanning()
-                    receive?(value)
-                    receive = nil
-                    return
-                }
-            }
-        }
-    }
-}
-
 private struct LobbyView: View {
     @StateObject private var lobby = NearbyRoom<Int>()
     @State private var name = ""
     @State private var capacity = 4
-    @State private var manual = false
-    @State private var scanning = false
-    @State private var input = ""
-    @State private var scanned: String?
     @State private var failure: String?
     @State private var rolls: [UUID: Int] = [:]
     @State private var currentRound: UUID?
@@ -447,7 +367,7 @@ private struct LobbyView: View {
                         ProgressView("Reconnecting · seats held for up to 60 seconds")
                     }
                     if lobby.round != nil { game }
-                    else { controls(room) }
+                    else { RelayLobbyControls(lobby) { failure = String(describing: $0) } }
                     if !lobby.isHost, let id = lobby.playerID, !lobby.reconnecting.contains(id) {
                         Button("Simulate interruption") { perform { try lobby.simulateInterruption(for: id) } }
                     }
@@ -455,7 +375,7 @@ private struct LobbyView: View {
                     Section("Joining") {
                         ProgressView()
                         if let code = lobby.verificationCode {
-                            Text("Verification code · \(code)").monospaced()
+                            RelayVerificationCode(code)
                         }
                     }
                 } else { setup }
@@ -480,15 +400,6 @@ private struct LobbyView: View {
                     if scores.wrappedValue[sender] == nil { scores.wrappedValue[sender] = roll }
                 }
             }
-            .sheet(isPresented: $scanning, onDismiss: {
-                if let scanned { join(scanned); self.scanned = nil }
-            }) {
-                Scanner { value in
-                    scanned = value
-                    scanning = false
-                    if value == nil { failure = "Scan failed. Paste the invitation instead." }
-                }
-            }
         }
     }
 
@@ -504,18 +415,9 @@ private struct LobbyView: View {
                 }.disabled(name.isEmpty)
             }
             Section("Join a room on the same Wi-Fi") {
-                Button("Scan lobby invitation") {
-                    Task {
-                        if DataScannerViewController.isSupported,
-                           await AVCaptureDevice.requestAccess(for: .video),
-                           DataScannerViewController.isAvailable {
-                            scanning = true
-                        } else { failure = "Camera unavailable. Paste an invitation." }
-                    }
-                }.disabled(name.isEmpty)
-                TextField("Paste lobby link", text: $input)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Join with link") { join(input) }.disabled(input.isEmpty || name.isEmpty)
+                RelayJoinView(.room) { url in
+                    perform { try lobby.join(url, identity: identity(), name: name) }
+                }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }
@@ -523,59 +425,16 @@ private struct LobbyView: View {
     private func roster(_ room: Room) -> some View {
         Section("Players · \(lobby.players.count) of \(room.capacity)") {
             ForEach(lobby.players) { player in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(player.name + (player.id == lobby.playerID ? " (you)" : ""))
-                        Text(player.id == room.host ? "Host" : "Guest").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if lobby.reconnecting.contains(player.id) {
-                        Text("Reconnecting").foregroundStyle(.orange)
-                    } else if let round = lobby.round {
-                        Text(round == currentRound ? rolls[player.id].map(String.init) ?? "Waiting" : "Waiting")
-                    } else {
-                        Text(player.ready ? "Ready" : "Waiting").foregroundStyle(player.ready ? Color.teal : .secondary)
-                    }
-                }
+                let score = currentRound == lobby.round ? rolls[player.id].map(String.init) : nil
+                RelayPlayerRow(player, in: room, localID: lobby.playerID,
+                               reconnecting: lobby.reconnecting.contains(player.id),
+                               detail: lobby.round == nil ? nil : (score ?? "Waiting"))
                 .swipeActions {
                     if lobby.isHost && player.id != room.host {
                         Button("Remove", role: .destructive) { perform { try lobby.remove(player.id) } }
                     }
                 }
             }
-        }
-    }
-
-    @ViewBuilder private func controls(_ room: Room) -> some View {
-        if lobby.isHost && lobby.players.count < room.capacity {
-            Section("Invite one player at a time") {
-                if let code = lobby.approvalCode {
-                    Text("Compare with the guest · \(code)").monospaced()
-                    Button("Accept player") { perform { try lobby.decide(allow: true) } }
-                    Button("Decline", role: .destructive) { perform { try lobby.decide(allow: false) } }
-                } else if lobby.inviting {
-                    if let url = lobby.invitation, let image = qr(url) {
-                        Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-                            .padding(20).background(.white).frame(maxWidth: 350)
-                        ShareLink(item: url.absoluteString)
-                    } else { ProgressView() }
-                    Button("Cancel invitation") { lobby.cancelInvitation() }
-                } else {
-                    Toggle("Approve guest before joining", isOn: $manual)
-                    Button("Invite next player") {
-                        perform { try lobby.invite(approval: manual ? .manual : .automatic) }
-                    }
-                }
-            }
-        }
-        Section {
-            let ready = lobby.players.first(where: { $0.id == lobby.playerID })?.ready == true
-            Button(ready ? "Mark not ready" : "Ready up") { perform { try lobby.setReady(!ready) } }
-            if lobby.isHost {
-                Button("Start round") { perform { try lobby.startRound() } }.disabled(!lobby.canStart)
-            }
-        } footer: {
-            Text("At least two players must join and everyone must be ready. Finish or cancel any open invitation first.")
         }
     }
 
@@ -598,16 +457,6 @@ private struct LobbyView: View {
 
     private func identity() throws -> DeviceIdentity {
         try .persistent(service: "dev.stitchrelay.demo")
-    }
-
-    private func join(_ text: String) {
-        perform {
-            guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                throw PairingError.invalidCode
-            }
-            try lobby.join(url, identity: identity(), name: name)
-            input = ""
-        }
     }
 
     private func perform(_ operation: () throws -> Void) {
@@ -654,17 +503,13 @@ private struct SyncView: View {
 private struct SavedSession: View {
     @ObservedObject var store: SyncedStore<SavedItem>
     @State private var text = ""
-    @State private var link = ""
-    @State private var scan = false
-    @State private var scanned: String?
     @State private var failure: String?
     @State private var confirm = false
 
     var body: some View {
         List {
             Section {
-                Label(store.detail.isEmpty ? (store.roomID == nil ? "Saved on this device" : "Sync paused") : store.detail,
-                      systemImage: store.state == .synced ? "checkmark.circle.fill" : "internaldrive")
+                RelaySyncStatusView(store)
                 if let failure { Text(failure).foregroundStyle(.red) }
                 if store.roomID != nil {
                     if store.state == .paused || store.state == .failed {
@@ -709,37 +554,17 @@ private struct SavedSession: View {
         .confirmationDialog("Stop sharing? Both devices keep their saved data.", isPresented: $confirm, titleVisibility: .visible) {
             Button("Unpair this device", role: .destructive) { perform { try store.unpair() } }
         }
-        .sheet(isPresented: $scan, onDismiss: {
-            if let scanned { join(scanned); self.scanned = nil }
-        }) {
-            Scanner { result in
-                scanned = result
-                scan = false
-                if result == nil { failure = "Scan failed. Paste the link instead." }
-            }
-        }
     }
 
     @ViewBuilder private var pairing: some View {
-        if let url = store.invitation, let image = qr(url) {
-            Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-                .padding(20).background(.white).frame(maxWidth: 350)
-            ShareLink(item: url.absoluteString)
+        if let url = store.invitation {
+            RelayInvitationView(url)
             Button("Cancel invitation") { store.pause() }
         } else if store.state == .connecting {
             Button("Cancel") { store.pause() }
         } else {
             Button("Create sync invitation") { perform { try store.invite() } }
-            Button("Scan sync invitation") {
-                Task {
-                    if DataScannerViewController.isSupported,
-                       await AVCaptureDevice.requestAccess(for: .video), DataScannerViewController.isAvailable {
-                        scan = true
-                    } else { failure = "Camera unavailable. Paste the link instead." }
-                }
-            }
-            TextField("Paste sync link", text: $link).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Join with link") { join(link) }.disabled(link.isEmpty)
+            RelayJoinView(.sync) { url in perform { try store.join(url) } }
         }
     }
 
@@ -775,16 +600,6 @@ private struct SavedSession: View {
                         .disabled(store.state != .synced)
                 }
             } else { Text("Invalid game history") }
-        }
-    }
-
-    private func join(_ raw: String) {
-        perform {
-            guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                throw PairingError.invalidCode
-            }
-            try store.join(url)
-            link = ""
         }
     }
 

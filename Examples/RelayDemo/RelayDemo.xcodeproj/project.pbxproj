@@ -4,13 +4,15 @@ A1 = {isa = PBXProject; buildConfigurationList = A2; compatibilityVersion = "Xco
 A2 = {isa = XCConfigurationList; buildConfigurations = (B1,B2,); defaultConfigurationName = Release; };
 A3 = {isa = PBXGroup; children = (A6,A7,AE,); sourceTree = "<group>"; };
 A4 = {isa = XCLocalSwiftPackageReference; relativePath = "../.."; };
-A5 = {isa = PBXNativeTarget; buildConfigurationList = A8; buildPhases = (A9,AA,); name = RelayDemo; productName = RelayDemo; productReference = A7; productType = "com.apple.product-type.application"; packageProductDependencies = (AB,); };
+A5 = {isa = PBXNativeTarget; buildConfigurationList = A8; buildPhases = (A9,AA,); name = RelayDemo; productName = RelayDemo; productReference = A7; productType = "com.apple.product-type.application"; packageProductDependencies = (AB,B8,); };
 A6 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayDemo.swift; sourceTree = "<group>"; };
 A7 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = RelayDemo.app; sourceTree = BUILT_PRODUCTS_DIR; };
 A8 = {isa = XCConfigurationList; buildConfigurations = (B3,B4,); defaultConfigurationName = Release; };
 A9 = {isa = PBXSourcesBuildPhase; files = (AC,AF,); };
-AA = {isa = PBXFrameworksBuildPhase; files = (AD,); };
+AA = {isa = PBXFrameworksBuildPhase; files = (AD,B9,); };
 AB = {isa = XCSwiftPackageProductDependency; package = A4; productName = StitchRelay; };
+B8 = {isa = XCSwiftPackageProductDependency; package = A4; productName = StitchRelayUI; };
+B9 = {isa = PBXBuildFile; productRef = B8; };
 AC = {isa = PBXBuildFile; fileRef = A6; };
 AE = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Model/Lab.swift; sourceTree = "<group>"; };
 AF = {isa = PBXBuildFile; fileRef = AE; };
