@@ -12,7 +12,7 @@ struct RelayDemo: App {
                 Demos().tabItem { Label("Demos", systemImage: "gamecontroller") }
                 PairView().tabItem { Label("Pair", systemImage: "qrcode") }
                 LobbyView().tabItem { Label("Lobby", systemImage: "person.3") }
-                Monitor().tabItem { Label("Monitor", systemImage: "waveform.path.ecg") }
+                SyncView().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
             }
             .environmentObject(lab)
             .task { await lab.connect() }
@@ -21,6 +21,7 @@ struct RelayDemo: App {
 }
 
 private struct Dashboard: View {
+    @State private var showMonitor = false
     @EnvironmentObject var lab: Lab
     var body: some View {
         NavigationStack {
@@ -58,6 +59,10 @@ private struct Dashboard: View {
                     Text("Open Pair on two devices on the same Wi-Fi to play a separate match.")
                 }
             }.navigationTitle("StitchRelay Lab")
+            .toolbar {
+                Button("Monitor") { showMonitor = true }
+            }
+            .sheet(isPresented: $showMonitor) { Monitor() }
         }
     }
 }
@@ -75,6 +80,7 @@ private struct Stats: View {
 }
 
 private struct Monitor: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var lab: Lab
     var body: some View {
         NavigationStack {
@@ -97,6 +103,7 @@ private struct Monitor: View {
                     }
                 }
             }.navigationTitle("Monitor")
+            .toolbar { Button("Done") { dismiss() } }
         }
     }
 }
@@ -600,6 +607,184 @@ private struct LobbyView: View {
             }
             try lobby.join(url, identity: identity(), name: name)
             input = ""
+        }
+    }
+
+    private func perform(_ operation: () throws -> Void) {
+        failure = nil
+        do { try operation() } catch { failure = String(describing: error) }
+    }
+}
+
+private struct SyncView: View {
+    @State private var store: SyncedStore<SavedItem>?
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let store {
+                    SavedSession(store: store)
+                } else if let failure {
+                    VStack {
+                        Text("Couldn’t open saved session").font(.headline)
+                        Text(failure)
+                        Button("Try again") { load() }
+                    }.padding()
+                } else { ProgressView() }
+            }
+            .navigationTitle("Sync")
+            .task { if store == nil { load() } }
+        }
+    }
+
+    private func load() {
+        do {
+            let directory = try FileManager.default.url(for: .applicationSupportDirectory,
+                in: .userDomainMask, appropriateFor: nil, create: true)
+            let identity = try DeviceIdentity.persistent(service: "dev.stitchrelay.demo")
+            let saved = try SyncedStore<SavedItem>(file: directory.appendingPathComponent("lab-v1.store"),
+                                                   identity: identity)
+            store = saved
+            saved.resume()
+        } catch { failure = error.localizedDescription }
+    }
+}
+
+private struct SavedSession: View {
+    @ObservedObject var store: SyncedStore<SavedItem>
+    @State private var text = ""
+    @State private var link = ""
+    @State private var scan = false
+    @State private var scanned: String?
+    @State private var failure: String?
+    @State private var confirm = false
+
+    var body: some View {
+        List {
+            Section {
+                Label(store.detail.isEmpty ? (store.roomID == nil ? "Saved on this device" : "Sync paused") : store.detail,
+                      systemImage: store.state == .synced ? "checkmark.circle.fill" : "internaldrive")
+                if let failure { Text(failure).foregroundStyle(.red) }
+                if store.roomID != nil {
+                    if store.state == .paused || store.state == .failed {
+                        Button("Resume sync") { store.resume() }
+                    } else {
+                        Button("Pause sync") { store.pause() }
+                        if store.state == .synced {
+                            Button("Simulate interruption") { store.simulateInterruption() }
+                        }
+                    }
+                    Button("Unpair", role: .destructive) { confirm = true }
+                } else { pairing }
+            } footer: {
+                Text("Sync shares all saved items with one trusted device. Both devices need to open Sync on the same network to exchange changes.")
+            }
+            if store.roomID != nil { savedGame }
+            Section("Shared checklist") {
+                HStack {
+                    TextField("Add an item", text: $text)
+                    Button("Add") {
+                        perform {
+                            try store.set(.task(String(text.prefix(120)), false), forKey: UUID().uuidString)
+                            text = ""
+                        }
+                    }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                ForEach(store.values.keys.sorted(), id: \.self) { key in
+                    if case .task(let title, let done) = store.values[key] {
+                        Button {
+                            perform { try store.set(.task(title, !done), forKey: key) }
+                        } label: {
+                            Label(title, systemImage: done ? "checkmark.circle.fill" : "circle")
+                                .strikethrough(done)
+                        }
+                        .swipeActions {
+                            Button("Delete", role: .destructive) { perform { try store.remove(key) } }
+                        }
+                    }
+                }
+            }
+        }
+        .confirmationDialog("Stop sharing? Both devices keep their saved data.", isPresented: $confirm, titleVisibility: .visible) {
+            Button("Unpair this device", role: .destructive) { perform { try store.unpair() } }
+        }
+        .sheet(isPresented: $scan, onDismiss: {
+            if let scanned { join(scanned); self.scanned = nil }
+        }) {
+            Scanner { result in
+                scanned = result
+                scan = false
+                if result == nil { failure = "Scan failed. Paste the link instead." }
+            }
+        }
+    }
+
+    @ViewBuilder private var pairing: some View {
+        if let url = store.invitation, let image = qr(url) {
+            Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
+                .padding(20).background(.white).frame(maxWidth: 350)
+            ShareLink(item: url.absoluteString)
+            Button("Cancel invitation") { store.pause() }
+        } else if store.state == .connecting {
+            Button("Cancel") { store.pause() }
+        } else {
+            Button("Create sync invitation") { perform { try store.invite() } }
+            Button("Scan sync invitation") {
+                Task {
+                    if DataScannerViewController.isSupported,
+                       await AVCaptureDevice.requestAccess(for: .video), DataScannerViewController.isAvailable {
+                        scan = true
+                    } else { failure = "Camera unavailable. Paste the link instead." }
+                }
+            }
+            TextField("Paste sync link", text: $link).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Join with link") { join(link) }.disabled(link.isEmpty)
+        }
+    }
+
+    private var moves: [Int] {
+        if case .game(let history) = store.values["board"] { return history }
+        return []
+    }
+
+    private var savedGame: some View {
+        Section("Saved game · You play \(store.isHost ? "X" : "O")") {
+            if store.state != .synced {
+                Text("Moves resume when both devices are up to date. Checklist edits still save offline.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let board = Board.replay(moves) {
+                let mine = board.turn == (store.isHost ? 0 : 1)
+                Text(board.result ?? (mine ? "Your turn" : "Waiting for opponent"))
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3)) {
+                    ForEach(0..<9) { i in
+                        Button {
+                            perform { try store.set(.game(moves + [i]), forKey: "board") }
+                        } label: {
+                            Text(board.cells[i]).font(.largeTitle.bold())
+                                .frame(maxWidth: .infinity).frame(height: 64)
+                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        }.buttonStyle(.plain)
+                            .disabled(!mine || board.result != nil || !board.cells[i].isEmpty || store.state != .synced)
+                            .accessibilityLabel("Square \(i + 1) \(board.cells[i])")
+                    }
+                }
+                if store.isHost && board.result != nil {
+                    Button("New game") { perform { try store.set(.game([]), forKey: "board") } }
+                        .disabled(store.state != .synced)
+                }
+            } else { Text("Invalid game history") }
+        }
+    }
+
+    private func join(_ raw: String) {
+        perform {
+            guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw PairingError.invalidCode
+            }
+            try store.join(url)
+            link = ""
         }
     }
 

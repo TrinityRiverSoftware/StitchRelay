@@ -299,3 +299,21 @@ enum MatchMove: Codable, Sendable {
         status = ""
     }
 }
+
+enum SavedItem: Codable, Sendable {
+    case task(String, Bool)
+    case game([Int])
+}
+
+extension Board {
+    static func replay(_ moves: [Int]) -> Board? {
+        guard moves.count <= 9 else { return nil }
+        var board = Board()
+        for index in moves {
+            let before = board.turn
+            board.play(index, by: before)
+            guard board.turn != before else { return nil }
+        }
+        return board
+    }
+}

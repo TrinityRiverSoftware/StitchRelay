@@ -8,14 +8,43 @@ Open [RelayDemo.xcodeproj](Examples/RelayDemo/RelayDemo.xcodeproj) in Xcode and 
 
 1. In **Local**, tap each seat to mark both players ready. Readiness is optional.
 2. In **Demos**, play tic-tac-toe by alternating turns on one screen. Switch to dice, counter, chat or checklist to send actions as either player.
-3. In **Monitor**, add 500 ms of delay and enable **Drop next action**. Return to the board and tap an empty square twice, waiting for the delay between taps. The first attempt leaves the board unchanged. The second places the mark. Inspect the event log for both outcomes.
+3. In **Local → Monitor**, add 500 ms of delay and enable **Drop next action**. Return to the board and tap an empty square twice, waiting for the delay between taps. The first attempt leaves the board unchanged. The second places the mark. Inspect the event log for both outcomes.
 4. Disconnect in **Local** and reopen. The app creates a fresh room and temporary keys. Demo state and counters live in memory across room changes. Restart the app to clear them.
 
 Each action travels through LocalRelay between two seats in the same process. The shared display updates after the receiving seat decrypts the action. Delivery time includes simulated delay and local processing. The monitor keeps 100 events and omits chat content. The separate **Pair** tab runs an independent two-device match. Monitor controls affect only the single-device demos.
 
 Run `swift test` from the repository root to exercise the library and Lab model. The example model is a test dependency and is excluded from the StitchRelay library product.
 
-## Automatic recovery · 0.6.0
+## Persistent synchronization · 0.7.0
+
+Use **Sync** for a two-device saved game and checklist. **Pair** and **Lobby** still manage live games in memory. Sync uses its own invitation and never automatically imports another game.
+
+1. Open Sync on two devices connected to the same local network. Host with **Create sync invitation**, then use **Scan sync invitation** on the other device. Share only with a trusted player. Both devices merge their entire saved collections.
+2. Wait for **Up to date** and play a few moves. The host plays X. Both players must be caught up before entering a move.
+3. Pause sync on one device. Add items on both devices, check an item, or swipe to delete it. Quit and relaunch the app, then open Sync again. The same device identity restores the pairing and the replicas reconcile automatically. No second scan is required.
+4. Use **Simulate interruption** to drop the socket. **Unpair** forgets the connection on this device only. Both devices retain all previously shared data. Unpair on both to stop retries. Pairing with someone new shares the retained items and board with them.
+
+### Using SyncedStore
+
+Use one instance per file, on the main actor. Choose a stable Keychain service and an app-private writable file URL. Keep the same Codable and Sendable value schema on both peers.
+
+```swift
+let identity = try DeviceIdentity.persistent(service: "com.example.game")
+let saves = try SyncedStore<String>(file: fileURL, identity: identity)
+saves.resume() // Restores a saved pairing if present.
+try saves.set("complete", forKey: "mission-1")
+// First pairing only: call saves.invite() on one device, then display
+// saves.invitation once published. Call saves.join(url) on the other.
+// Both operations throw. Observe saves.state, saves.detail and saves.values.
+```
+
+A change is written atomically before publication. Each replica encrypts its file with a key derived from its own device identity. The file includes the key agreement context for restoring the channel. Losing the Keychain identity makes the file unreadable. Keep the file URL unique to that identity. A failed read or decryption throws without replacing the file.
+
+On reconnect, both sides exchange their latest records one at a time, including deletions. A receiver acknowledges a change after saving it or determining that its own version wins. Each edit increments a logical clock beyond all revisions seen locally. The higher revision wins per key. Equal revisions favor deletion, then the lexicographically greater replica UUID. This order does not depend on device clocks. A later edit that has seen a deletion can restore that key. For independent edits, store each item under its own key. The demo saves the entire move history as one value.
+
+This is for small data sets. Keys are 1–128 UTF-8 bytes, values at most 32 KiB of JSON. Writes rewrite the full encrypted snapshot, and deletion markers are retained. No remote server holds changes. Devices must eventually run together with local connectivity. The Sync tab creates a fresh authenticated stream after a loss and retries while active, independently of the 60-second live game window. It does not provide background execution, multi-party persistence or host migration.
+
+## Automatic recovery
 
 Keep both devices running the updated Lab on the same local network. Start a game, make a move, then tap **Simulate interruption** in Pair or on a Lobby guest. This closes the actual TCP socket while preserving the in-memory session. The devices reconnect without scanning or approving again.
 
