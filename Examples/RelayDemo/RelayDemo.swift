@@ -229,7 +229,12 @@ private struct PairView: View {
                     }
                     if let room = match.activeRoom {
                         if match.connected {
-                            nearbyBoard
+                            nearbyBoard.disabled(match.recovering)
+                            if match.recovering {
+                                ProgressView("Reconnecting for up to 60 seconds…")
+                            } else {
+                                Button("Simulate interruption") { match.simulateInterruption() }
+                            }
                         } else if match.ended {
                             if let channel = match.retryChannel {
                                 Text("Retry on the guest first, then the host. This starts a new game.")
@@ -431,8 +436,14 @@ private struct LobbyView: View {
                 if let failure { Text(failure).foregroundStyle(.red) }
                 if let room = lobby.room {
                     roster(room)
+                    if !lobby.reconnecting.isEmpty {
+                        ProgressView("Reconnecting · seats held for up to 60 seconds")
+                    }
                     if lobby.round != nil { game }
                     else { controls(room) }
+                    if !lobby.isHost, let id = lobby.playerID, !lobby.reconnecting.contains(id) {
+                        Button("Simulate interruption") { perform { try lobby.simulateInterruption(for: id) } }
+                    }
                 } else if lobby.joining {
                     Section("Joining") {
                         ProgressView()
@@ -511,7 +522,9 @@ private struct LobbyView: View {
                         Text(player.id == room.host ? "Host" : "Guest").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if let round = lobby.round {
+                    if lobby.reconnecting.contains(player.id) {
+                        Text("Reconnecting").foregroundStyle(.orange)
+                    } else if let round = lobby.round {
                         Text(round == currentRound ? rolls[player.id].map(String.init) ?? "Waiting" : "Waiting")
                     } else {
                         Text(player.ready ? "Ready" : "Waiting").foregroundStyle(player.ready ? Color.teal : .secondary)

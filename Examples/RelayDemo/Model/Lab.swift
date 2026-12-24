@@ -168,6 +168,7 @@ enum MatchMove: Codable, Sendable {
 @MainActor final class NearbyMatch: ObservableObject {
     @Published var board = Board()
     @Published var status = ""
+    @Published var recovering = false
     @Published var connected = false
     @Published var published = false
     @Published var ended = false
@@ -212,7 +213,14 @@ enum MatchMove: Codable, Sendable {
             self?.approvalCode = code
         }
         link = transport
-        transport.onProgress = { [weak self] message in self?.status = message }
+        transport.onRecoveryChange = { [weak self] interrupted in
+            self?.recovering = interrupted
+            self?.status = interrupted ? "Reconnecting · board saved" : (host ? "Connected · You play X" : "Connected · You play O")
+        }
+        transport.onProgress = { [weak self] message in
+            guard self?.recovering == false else { return }
+            self?.status = message
+        }
         reader = Task { [weak self] in
             for await event in transport.events {
                 guard let self, self.link === transport else { return }
@@ -232,6 +240,7 @@ enum MatchMove: Codable, Sendable {
                     self.invitation = nil
                     self.approvalCode = nil
                     self.status = reason
+                    self.recovering = false
                     self.connected = false
                     self.ended = true
                 }
@@ -247,8 +256,10 @@ enum MatchMove: Codable, Sendable {
         }
     }
 
+    func simulateInterruption() { link?.simulateInterruption() }
+
     func send(_ move: MatchMove) {
-        guard connected, let link else { return }
+        guard connected, !recovering, let link else { return }
         let previous = board
         guard apply(move, by: seat) else { return }
         do { try link.send(move) } catch {
@@ -271,6 +282,7 @@ enum MatchMove: Codable, Sendable {
     }
 
     func reset() {
+        recovering = false
         activeRoom = nil
         retryChannel = nil
         approvalCode = nil

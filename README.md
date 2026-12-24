@@ -15,7 +15,23 @@ Each action travels through LocalRelay between two seats in the same process. Th
 
 Run `swift test` from the repository root to exercise the library and Lab model. The example model is a test dependency and is excluded from the StitchRelay library product.
 
-## Multiplayer rooms · 0.5.0
+## Automatic recovery · 0.6.0
+
+Keep both devices running the updated Lab on the same local network. Start a game, make a move, then tap **Simulate interruption** in Pair or on a Lobby guest. This closes the actual TCP socket while preserving the in-memory session. The devices reconnect without scanning or approving again.
+
+- **Pair** keeps the board visible and pauses input on the reconnecting device. Check that the correct player can take the next turn.
+- **Lobby** retains the player ID, readiness and current round. Other players see the interrupted seat. They can continue the round, but the host cannot start a new one while a seat is reconnecting.
+- **Leave**, **Remove** and **Close room** end participation. A disconnected peer that cannot receive the leave notice may wait until its own deadline.
+
+### Recovery contract
+
+NearbyLink negotiates recovery during setup. Both peers must support it. A socket error or 12 seconds without traffic triggers rediscovery. Idle connections send heartbeats every four seconds. Retry delays start at one second and double up to four seconds between failed attempts. The overall recovery window is 60 seconds from detection. Reconnecting peers confirm fresh challenges and exchange receive positions before replaying missing messages in order.
+
+Observe `link.isRecovering` or set `link.onRecoveryChange` before connecting. Keep the original events reader running. Successful recovery does not emit another initial connection event. Use `NearbyRoom.reconnecting` to show interrupted seat IDs. A failed recovery ends with a closed event. In a room, a lost guest then frees the seat and ends any active round.
+
+Each link retains up to 64 unacknowledged outbound messages in memory, including messages sent during recovery. A full queue throws `LinkError.queueFull`. If the host cannot forward a room update, it closes the affected link. A receipt confirms acceptance into the remote transport stream only. The game still owns persistence and processing. Recovery cannot restore a terminated app, migrate a host, or guarantee delivery after the window expires.
+
+## Multiplayer rooms
 
 Open **Lobby** on two to eight devices on the same local network. Enter a player name on each. The host selects the total number of seats and taps **Create room**, then **Invite next player**. Each guest scans a fresh code in Lobby. The Pair tab uses separate two-player invitations.
 
@@ -45,7 +61,7 @@ try lobby.invite()
 
 Observe the published roster, round ID and connection status. For manual admission, use `invite(approval: .manual)`, compare `approvalCode` with the guest’s `verificationCode`, then call `decide(allow:)`. Cancel unused invitations with `cancelInvitation()`. Call `leave()` before discarding the room.
 
-Every guest has an encrypted connection to the host. The host reads and forwards game messages in order to all participants, including the sender. The host assigns sender IDs from the connection. Player names are display labels and can repeat. A device identity can occupy only one seat. Messages are limited to 32 KiB of encoded JSON. Game rules and fair play remain the app’s responsibility. The sample uses client-generated rolls. There is no automatic reconnection, host migration or offline storage.
+Every guest has an encrypted connection to the host. The host reads and forwards game messages in order to all participants, including the sender. The host assigns sender IDs from the connection. Player names are display labels and can repeat. A device identity can occupy only one seat. Messages are limited to 32 KiB of encoded JSON. Game rules and fair play remain the app’s responsibility. The sample uses client-generated rolls. Messages queued for a round that has already ended are ignored by the host.
 
 ## Integrate a game
 
@@ -96,7 +112,7 @@ The app stores a device key in the local Keychain. Each app should supply its ow
 - **Opening TCP connection** — the service was discovered but the endpoint has not connected.
 - **Confirming pairing keys** — TCP connected but the encrypted exchange did not finish.
 
-After a connected match drops, retry on the guest first, then the host. If initial setup fails, reset and create a fresh invitation. Retry keeps the pairing in memory and starts a fresh game. Resetting either app clears that pairing.
+Wait for automatic recovery first. If it expires, retry on the guest first, then the host. If initial setup fails, reset and create a fresh invitation. Retry keeps the pairing in memory and starts a fresh game. Resetting either app clears that pairing.
 
 ### One scan
 
@@ -129,7 +145,7 @@ let packet = try channel.seal("ready")
 let received = try response.channel.open(packet, as: String.self)
 ```
 
-Trust depends on scanning the intended player's screen or using an authenticated channel for both links. Codes carry stable public keys. Avoid public posting. CryptoKit provides Curve25519 key agreement, HKDF-SHA256 and ChaChaPoly for directional payloads. Raw PairedChannel payloads have no replay tracking. There is no forward secrecy, delivery receipt or durable peer roster. Do not use the prototype for sensitive data.
+Trust depends on scanning the intended player's screen or using an authenticated channel for both links. Codes carry stable public keys. Avoid public posting. CryptoKit provides Curve25519 key agreement, HKDF-SHA256 and ChaChaPoly for directional payloads. Raw PairedChannel payloads have no replay tracking. There is no forward secrecy, application-level delivery receipt or durable peer roster. Do not use the prototype for sensitive data.
 
 ## NearbyLink
 
@@ -146,8 +162,8 @@ func start(channel: PairedChannel, hosting: Bool) throws -> NearbyLink<Int> {
 
 Keep the link alive and consume its `events` stream from one task. Wait for `.connected` before calling `try link.send(4)`. Handle `.received(let square)` and `.closed(let reason)`. Call `close()` when leaving. See [NearbyMatch](Examples/RelayDemo/Model/Lab.swift) for a full example.
 
-The listening device advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the listener slot during negotiation, so another local client can interrupt setup. Automatic reconnection and offline queues are not provided.
+The listening device advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the listener slot during negotiation, so another local client can interrupt setup. The recovery queue is temporary and intended for low-rate game events.
 
-Run `STITCH_BONJOUR_TEST=1 swift test` to include Bonjour discovery, a full game, a rematch and disconnect checks on one Mac. Physical-device testing also exercises camera permissions, local network privacy and the Wi-Fi access point.
+Run `STITCH_BONJOUR_TEST=1 swift test` to include Bonjour discovery, a full game, a rematch, repeated interruptions, queue limits, recovery expiry and disconnect checks on one Mac. Physical-device testing also exercises camera permissions, local network privacy and the Wi-Fi access point.
 
 Use semantic version tags when publishing. Before 1.0, minor releases may change the API. Envelope versions evolve independently.
