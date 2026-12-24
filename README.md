@@ -1,6 +1,6 @@
-# StitchRelay 0.3.0
+# StitchRelay 0.4.0
 
-StitchRelay is an experimental Swift 6 package for local multiplayer sessions and QR pairing. It supports iOS 16+ and macOS 13+. Cross-device message transport is still in development.
+StitchRelay is an experimental Swift 6 package for local multiplayer sessions and QR-paired games over a shared network. It supports iOS 16+ and macOS 13+. Nearby play requires a local network that permits Bonjour and peer traffic. Internet relaying is not included.
 
 ## Try StitchRelay Lab
 
@@ -11,7 +11,7 @@ Open [RelayDemo.xcodeproj](Examples/RelayDemo/RelayDemo.xcodeproj) in Xcode and 
 3. In **Monitor**, add 500 ms of delay and enable **Drop next action**. Return to the board and tap an empty square twice, waiting for the delay between taps. The first attempt leaves the board unchanged. The second places the mark. Inspect the event log for both outcomes.
 4. Disconnect in **Room** and reopen. The app creates a fresh room and temporary keys. Demo state and counters live in memory across room changes. Restart the app to clear them.
 
-Each action travels through LocalRelay between two seats in the same process. The shared display updates after the receiving seat decrypts the action. Delivery time includes simulated delay and local processing. The monitor keeps 100 events and omits chat content. The separate **Pair** tab uses device identities for QR exchange and does not carry demo moves.
+Each action travels through LocalRelay between two seats in the same process. The shared display updates after the receiving seat decrypts the action. Delivery time includes simulated delay and local processing. The monitor keeps 100 events and omits chat content. The separate **Pair** tab runs an independent two-device match. Monitor controls affect only the single-device demos.
 
 Run `swift test` from the repository root to exercise the library and Lab model. The example model is a test dependency and is excluded from the StitchRelay library product.
 
@@ -50,9 +50,9 @@ Room JSON contains id and host UUIDs and integer capacity. Session handles stay 
 
 ## Pairing on two devices
 
-Use two devices with clocks set automatically. Open Pair on both. Create an invitation on the host. Scan it on the guest, then scan the guest reply on the host. Check that the room IDs match. You can also share and paste each link through a trusted channel. The custom links are parsed inside the app. They do not auto-launch it.
+Install the signed demo on two iPhones on the same Wi-Fi with clocks set automatically. Allow Camera and Local Network access when prompted. Open Pair on both. Create an invitation on the host. Scan it on the guest, then scan the guest reply on the host. Check that the room IDs match. You can also share and paste each link through a trusted channel. The custom links are parsed inside the app. They do not auto-launch it.
 
-The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. The guest cannot tell whether the host has accepted until a transport delivers a response.
+The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. After both peers confirm their keys, the board appears. The host plays X first. The guest plays O. Only the host can start a rematch after a win or draw. Leaving closes the socket. To recover from a timeout or a dropped connection, reset both devices and pair again.
 
 ```swift
 let host = try DeviceIdentity.persistent(service: "com.example.game")
@@ -66,6 +66,25 @@ let packet = try channel.seal("ready")
 let received = try response.channel.open(packet, as: String.self)
 ```
 
-Trust depends on scanning the intended player's screen or using an authenticated channel for both links. Codes carry stable public keys. Avoid public posting. CryptoKit provides Curve25519 key agreement, HKDF-SHA256 and ChaChaPoly for directional payloads. There is no forward secrecy, replay tracking, proof of receipt or durable peer roster. Do not use the prototype for sensitive data. The pairing demo is independent of LocalRelay. The next milestone is moving sealed packets between devices and confirming the handshake.
+Trust depends on scanning the intended player's screen or using an authenticated channel for both links. Codes carry stable public keys. Avoid public posting. CryptoKit provides Curve25519 key agreement, HKDF-SHA256 and ChaChaPoly for directional payloads. Raw PairedChannel payloads have no replay tracking. There is no forward secrecy, delivery receipt or durable peer roster. Do not use the prototype for sensitive data.
+
+## NearbyLink
+
+Add `NSLocalNetworkUsageDescription` and the `_stitchrelay._tcp` entry in `NSBonjourServices` to your app, as shown in [Info.plist](Examples/RelayDemo/Info.plist). Add camera usage text if scanning QR codes. The guest listens before displaying the reply. The host connects after accepting it. Use the same Codable and Sendable type on both devices.
+
+```swift
+@MainActor
+func start(channel: PairedChannel, hosting: Bool) throws -> NearbyLink<Int> {
+    let link = NearbyLink<Int>(channel: channel)
+    if hosting { try link.connect() } else { try link.listen() }
+    return link
+}
+```
+
+Keep the link alive and consume its `events` stream from one task. Wait for `.connected` before calling `try link.send(4)`. Handle `.received(let square)` and `.closed(let reason)`. Call `close()` when leaving. See [NearbyMatch](Examples/RelayDemo/Model/Lab.swift) for a full example.
+
+The guest advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the guest slot during negotiation, so another local client can interrupt setup. No reconnect or offline queue is provided.
+
+Run `STITCH_BONJOUR_TEST=1 swift test` to include Bonjour discovery, a full game, a rematch and disconnect checks on one Mac. Physical-device testing also exercises camera permissions, local network privacy and the Wi-Fi access point.
 
 Use semantic version tags when publishing. Before 1.0, minor releases may change the API. Envelope versions evolve independently.

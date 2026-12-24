@@ -159,3 +159,84 @@ struct Event: Identifiable {
         } catch { log("Receive failed · \(error)") }
     }
 }
+
+enum MatchMove: Codable, Sendable {
+    case play(Int)
+    case rematch
+}
+
+@MainActor final class NearbyMatch: ObservableObject {
+    @Published var board = Board()
+    @Published var status = ""
+    @Published var connected = false
+    @Published var ended = false
+    private(set) var seat = 0
+    private var link: NearbyLink<MatchMove>?
+    private var reader: Task<Void, Never>?
+
+    func start(_ channel: PairedChannel, host: Bool) {
+        reset()
+        seat = host ? 0 : 1
+        status = host ? "Connecting to guest…" : "Waiting for the host to scan…"
+        let transport = NearbyLink<MatchMove>(channel: channel)
+        link = transport
+        reader = Task { [weak self] in
+            for await event in transport.events {
+                guard let self, self.link === transport else { return }
+                switch event {
+                case .listening: break
+                case .connected:
+                    self.connected = true
+                    self.status = host ? "Connected · You play X" : "Connected · You play O"
+                case .received(let move):
+                    if !self.apply(move, by: 1 - self.seat) { transport.close() }
+                case .closed(let reason):
+                    self.status = reason
+                    self.connected = false
+                    self.ended = true
+                }
+            }
+        }
+        do {
+            if host { try transport.connect() } else { try transport.listen() }
+        } catch {
+            transport.close()
+            status = error.localizedDescription
+            ended = true
+        }
+    }
+
+    func send(_ move: MatchMove) {
+        guard connected, let link else { return }
+        let previous = board
+        guard apply(move, by: seat) else { return }
+        do { try link.send(move) } catch {
+            board = previous
+            link.close()
+        }
+    }
+
+    private func apply(_ move: MatchMove, by player: Int) -> Bool {
+        switch move {
+        case .play(let index):
+            let previous = board.cells
+            board.play(index, by: player)
+            return board.cells != previous
+        case .rematch:
+            guard player == 0, board.result != nil else { return false }
+            board = Board()
+            return true
+        }
+    }
+
+    func reset() {
+        reader?.cancel()
+        reader = nil
+        link?.close()
+        link = nil
+        board = Board()
+        connected = false
+        ended = false
+        status = ""
+    }
+}

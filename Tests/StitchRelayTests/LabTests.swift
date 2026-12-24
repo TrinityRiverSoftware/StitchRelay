@@ -60,3 +60,39 @@ private func deliver(_ action: Action, from seat: Int, in lab: Lab) async throws
     #expect(lab.count == 0)
     await lab.close()
 }
+
+@MainActor
+private func waitForMatch(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(10)
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(condition())
+}
+
+import Foundation
+import StitchRelay
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["STITCH_BONJOUR_TEST"] == "1"))
+@MainActor func nearbyGame() async throws {
+    let offer = try DeviceIdentity().invite(roomID: UUID())
+    let reply = try DeviceIdentity().respond(to: offer.link)
+    let host = NearbyMatch(), guest = NearbyMatch()
+    defer { host.reset(); guest.reset() }
+    guest.start(reply.channel, host: false)
+    host.start(try await offer.accept(reply.reply), host: true)
+    try await waitForMatch { host.connected && guest.connected }
+    guest.send(.play(8))
+    #expect(guest.board.cells[8].isEmpty)
+    for (turn, cell) in [0, 3, 1, 4, 2].enumerated() {
+        (turn.isMultiple(of: 2) ? host : guest).send(.play(cell))
+        try await waitForMatch { !host.board.cells[cell].isEmpty && host.board.cells == guest.board.cells }
+    }
+    #expect(host.board.result == "X wins" && guest.board.result == "X wins")
+    guest.send(.rematch)
+    #expect(guest.board.result != nil)
+    host.send(.rematch)
+    try await waitForMatch { guest.board.result == nil && host.board.cells == guest.board.cells }
+    guest.reset()
+    try await waitForMatch { host.ended && !host.connected }
+}

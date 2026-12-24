@@ -54,7 +54,7 @@ private struct Dashboard: View {
                 Stats()
                 Section("Try it") {
                     Text("Play both sides of a game in Demos. In Monitor, drop the next move and watch the board stay put.")
-                    Text("Pair is a separate QR exchange for two devices. It does not connect this room.")
+                    Text("Open Pair on two devices on the same Wi-Fi to play a separate match.")
                 }
             }.navigationTitle("StitchRelay Lab")
         }
@@ -188,6 +188,7 @@ import CoreImage.CIFilterBuiltins
 import AVFoundation
 
 private struct PairView: View {
+    @StateObject private var match = NearbyMatch()
     @State private var invite: HostInvitation?
     @State private var code: URL?
     @State private var channel: PairedChannel?
@@ -199,7 +200,7 @@ private struct PairView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    if let code {
+                    if let code, !match.connected, !match.ended {
                         Text(invite == nil ? "Show this reply to the host." : "Have the guest scan this code within five minutes.")
                         if let image = qr(code) {
                             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
@@ -208,11 +209,16 @@ private struct PairView: View {
                         ShareLink(item: code.absoluteString)
                     }
                     if let channel {
-                        Text(invite == nil ? "Waiting for the host to scan your reply." : "Reply accepted")
+                        Text(match.status).font(.headline)
                         Text(channel.roomID.uuidString).font(.caption.monospaced())
-                        Text("Keys only. Game moves stay on this device.").foregroundStyle(.secondary)
+                        if match.connected {
+                            nearbyBoard
+                        } else if match.ended {
+                            Text("Reset on both devices and pair again.")
+                        }
                     } else {
                         if invite == nil {
+                            Text("Connect both devices to the same Wi-Fi and allow local network access.").foregroundStyle(.secondary)
                             Button("Create invitation") {
                                 process { 
                                     let offer = try identity().invite(roomID: UUID())
@@ -235,7 +241,7 @@ private struct PairView: View {
                         Button("Use link") { receive(input) }.disabled(input.isEmpty)
                     }
                     if let error { Text(error).foregroundStyle(.red) }
-                    Button("Reset") { code = nil; invite = nil; channel = nil; error = nil; input = "" }
+                    Button(match.connected ? "Leave match" : "Reset") { match.reset(); code = nil; invite = nil; channel = nil; error = nil; input = "" }
                 }.padding()
             }
             .navigationTitle("Pair players")
@@ -244,6 +250,32 @@ private struct PairView: View {
                     scanning = false
                     if let result { receive(result) } else { error = "Scan failed. Paste the link instead." }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private var nearbyBoard: some View {
+        let mine = match.board.turn == match.seat
+        Text(match.board.result ?? (mine ? "Your turn" : "Waiting for opponent"))
+            .font(.title2.bold())
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3)) {
+            ForEach(0..<9) { i in
+                let mark = match.board.cells[i]
+                Button { match.send(.play(i)) } label: {
+                    Text(mark).font(.largeTitle.bold())
+                        .foregroundStyle(mark == "X" ? Color.indigo : .teal)
+                        .frame(maxWidth: .infinity).frame(height: 80)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                }.buttonStyle(.plain)
+                    .disabled(!mine || !mark.isEmpty || match.board.result != nil)
+                    .accessibilityLabel("Square \(i + 1), \(mark.isEmpty ? "empty" : mark)")
+            }
+        }.frame(maxWidth: 400)
+        if match.board.result != nil {
+            if match.seat == 0 {
+                Button("Play again") { match.send(.rematch) }.buttonStyle(.borderedProminent)
+            } else {
+                Text("The host can start a rematch.")
             }
         }
     }
@@ -267,6 +299,7 @@ private struct PairView: View {
                     let accepted = try await invite.accept(url)
                     guard self.invite === invite else { return }
                     channel = accepted
+                    match.start(accepted, host: true)
                     code = nil
                 } catch { self.error = String(describing: error) }
             }
@@ -275,6 +308,7 @@ private struct PairView: View {
                 let result = try identity().respond(to: url)
                 code = result.reply
                 channel = result.channel
+                match.start(result.channel, host: false)
             }
         }
     }
