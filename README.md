@@ -52,7 +52,13 @@ Room JSON contains id and host UUIDs and integer capacity. Session handles stay 
 
 Install the signed demo on two iPhones on the same Wi-Fi with clocks set automatically. Allow Camera and Local Network access when prompted. Open Pair on both. Create an invitation on the host. Scan it on the guest, then scan the guest reply on the host. Check that the room IDs match. You can also share and paste each link through a trusted channel. The custom links are parsed inside the app. They do not auto-launch it.
 
-The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. After both peers confirm their keys, the board appears. The host plays X first. The guest plays O. Only the host can start a rematch after a win or draw. Leaving closes the socket. To recover from a timeout or a dropped connection, reset both devices and pair again.
+The app stores a device key in the local Keychain. Each app should supply its own service name. An invitation lasts five minutes and can be accepted once. Reset discards the in-memory exchange. After both peers confirm their keys, the board appears. The host plays X first. The guest plays O. Only the host can start a rematch after a win or draw. Leaving closes the socket. The guest reply appears after Bonjour publishes the room. Keep both apps open during setup. If the connection times out, check the last step shown on each screen.
+
+- **Publishing or looking for a room** — check Local Network access for both apps, use the same Wi-Fi and avoid networks with client isolation.
+- **Opening TCP connection** — the service was discovered but the endpoint has not connected.
+- **Confirming pairing keys** — TCP connected but the encrypted exchange did not finish.
+
+After both scans, restart the guest connection first, then retry on the host. Retry keeps the pairing in memory and starts a fresh game. Resetting either app clears that pairing.
 
 ```swift
 let host = try DeviceIdentity.persistent(service: "com.example.game")
@@ -83,7 +89,7 @@ func start(channel: PairedChannel, hosting: Bool) throws -> NearbyLink<Int> {
 
 Keep the link alive and consume its `events` stream from one task. Wait for `.connected` before calling `try link.send(4)`. Handle `.received(let square)` and `.closed(let reason)`. Call `close()` when leaving. See [NearbyMatch](Examples/RelayDemo/Model/Lab.swift) for a full example.
 
-The guest advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the guest slot during negotiation, so another local client can interrupt setup. No reconnect or offline queue is provided.
+The guest advertises a room UUID on the LAN. Both sides exchange encrypted challenges before accepting ordered payloads bound to that connection. Frames are limited to 64 KiB after encryption. A send queues data locally. An invalid frame or a full 128-event buffer closes the connection. The first inbound connection occupies the guest slot during negotiation, so another local client can interrupt setup. Automatic reconnection and offline queues are not provided.
 
 Run `STITCH_BONJOUR_TEST=1 swift test` to include Bonjour discovery, a full game, a rematch and disconnect checks on one Mac. Physical-device testing also exercises camera permissions, local network privacy and the Wi-Fi access point.
 

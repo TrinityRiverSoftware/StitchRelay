@@ -96,3 +96,22 @@ import StitchRelay
     guest.reset()
     try await waitForMatch { host.ended && !host.connected }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["STITCH_BONJOUR_TEST"] == "1"))
+@MainActor func retryWithoutRescanning() async throws {
+    let offer = try DeviceIdentity().invite(roomID: UUID())
+    let reply = try DeviceIdentity().respond(to: offer.link)
+    let accepted = try await offer.accept(reply.reply)
+    let host = NearbyMatch(), guest = NearbyMatch()
+    defer { host.reset(); guest.reset() }
+    for _ in 0..<2 {
+        guest.start(reply.channel, host: false)
+        try await waitForMatch { guest.published }
+        host.start(accepted, host: true)
+        try await waitForMatch { host.connected && guest.connected }
+        host.send(.play(0))
+        try await waitForMatch { guest.board.cells[0] == "X" }
+        host.reset()
+        try await waitForMatch { guest.ended }
+    }
+}

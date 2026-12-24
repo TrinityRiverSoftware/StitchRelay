@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import OSLog
 
 /// A single, ordered, encrypted TCP connection for one paired room.
 /// Retain the link until close(). Create a new link after disconnection.
@@ -15,6 +16,27 @@ import Network
     private let channel: PairedChannel
     private let challenge = UUID()
     private var peerChallenge: UUID?
+    /// Optional setup updates for presenting connection progress without exposing pairing data.
+    public var onProgress: ((String) -> Void)?
+    private var browser: NWBrowser?
+    private var stage = "Network setup"
+    private var parameters: NWParameters {
+        let options = NWParameters.tcp
+        options.includePeerToPeer = true
+        return options
+    }
+
+    private func progress(_ message: String) {
+        guard !ended, !ready else { return }
+        stage = message
+        Logger(subsystem: "StitchRelay", category: "Nearby").info("\(message, privacy: .public)")
+        onProgress?(message)
+    }
+
+    private func waiting(_ error: NWError) {
+        progress("Waiting for local network access (\(error)). Check Settings → Privacy & Security → Local Network.")
+    }
+
     private var listener: NWListener?
     private var socket: NWConnection?
     private var timer: Task<Void, Never>?
@@ -45,10 +67,25 @@ import Network
 
     func listen(advertise: Bool) throws {
         guard !started, !ended else { throw LinkError.unavailable }
-        let server = try NWListener(using: .tcp)
+        let server = try NWListener(using: parameters)
         started = true
         listener = server
-        if advertise { server.service = .init(name: name, type: service) }
+        if advertise {
+            progress("Publishing the guest room on Bonjour…")
+            server.service = .init(name: name, type: service)
+            server.serviceRegistrationUpdateHandler = { [weak self] change in
+                guard case .add(let endpoint) = change,
+                      case .service(let registered, _, _, _) = endpoint else { return }
+                Task { @MainActor in
+                    guard let self, !self.ended, self.socket == nil else { return }
+                    guard registered == self.name else {
+                        self.finish("Room name already in use. Create a new invitation.")
+                        return
+                    }
+                    self.emit(.listening)
+                }
+            }
+        }
         server.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in
                 guard let self, !self.ended, self.socket == nil else { connection.cancel(); return }
@@ -59,7 +96,8 @@ import Network
             Task { @MainActor in
                 guard let self, self.listener != nil else { return }
                 switch state {
-                case .ready: self.emit(.listening)
+                case .ready where !advertise: self.emit(.listening)
+                case .waiting(let error): self.waiting(error)
                 case .failed(let error): self.finish(error.localizedDescription)
                 default: break
                 }
@@ -71,7 +109,35 @@ import Network
 
     /// Host resolves the guest's Bonjour service after accepting the reply.
     public func connect() throws {
-        try connect(to: .service(name: name, type: service, domain: "local.", interface: nil))
+        guard !started, !ended else { throw LinkError.unavailable }
+        started = true
+        progress("Looking for the guest on the local network…")
+        let search = NWBrowser(for: .bonjour(type: service, domain: nil), using: parameters)
+        browser = search
+        search.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor in
+                guard let self, self.browser != nil else { return }
+                switch state {
+                case .waiting(let error): self.waiting(error)
+                case .failed(let error): self.finish("Bonjour discovery failed (\(error))")
+                default: break
+                }
+            }
+        }
+        search.browseResultsChangedHandler = { [weak self] results, _ in
+            Task { @MainActor in
+                guard let self, let browser = self.browser, !self.ended else { return }
+                for result in results {
+                    guard case .service(let found, _, _, _) = result.endpoint, found == self.name else { continue }
+                    self.browser = nil
+                    browser.cancel()
+                    self.attach(NWConnection(to: result.endpoint, using: self.parameters))
+                    return
+                }
+            }
+        }
+        search.start(queue: queue)
+        timeout(seconds: 60)
     }
 
     func connect(to endpoint: NWEndpoint) throws {
@@ -84,18 +150,22 @@ import Network
         timer?.cancel()
         timer = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            self?.finish("Connection timed out. Check local network access and pair again.")
+            guard let self, !Task.isCancelled else { return }
+            self.finish("Timed out. Last step: \(self.stage)")
         }
     }
 
     private func attach(_ connection: NWConnection) {
+        progress("Room found. Opening TCP connection…")
         socket = connection
         timeout(seconds: 30)
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 guard let self, !self.ended else { return }
                 switch state {
+                case .waiting(let error): self.waiting(error)
                 case .ready:
+                    self.progress("TCP connected. Confirming pairing keys…")
                     do {
                         try self.write(.hello(self.challenge))
                         self.read(4, header: true)
@@ -176,7 +246,10 @@ import Network
 
     private func finish(_ reason: String) {
         guard !ended else { return }
+        Logger(subsystem: "StitchRelay", category: "Nearby").info("Closed: \(reason, privacy: .public)")
         ended = true
+        browser?.cancel()
+        browser = nil
         timer?.cancel()
         listener?.cancel()
         listener = nil

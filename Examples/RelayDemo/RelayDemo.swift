@@ -194,13 +194,26 @@ private struct PairView: View {
     @State private var channel: PairedChannel?
     @State private var input = ""
     @State private var scanning = false
+    @State private var scannedLink: String?
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    if let code, !match.connected, !match.ended {
+                    if channel != nil {
+                        Text(match.status).font(.headline)
+                        if !match.connected {
+                            Text("Allow Local Network on both devices and keep Pair open on the same Wi-Fi. Guest Wi-Fi may isolate players.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            Button("Open app settings") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                        }
+                    }
+                    if let code, !match.connected, !match.ended, invite != nil || match.published {
                         Text(invite == nil ? "Show this reply to the host." : "Have the guest scan this code within five minutes.")
                         if let image = qr(code) {
                             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
@@ -209,12 +222,17 @@ private struct PairView: View {
                         ShareLink(item: code.absoluteString)
                     }
                     if let channel {
-                        Text(match.status).font(.headline)
                         Text(channel.roomID.uuidString).font(.caption.monospaced())
                         if match.connected {
                             nearbyBoard
                         } else if match.ended {
-                            Text("Reset on both devices and pair again.")
+                            Text("Retry on the guest first, then the host. This starts a new game.")
+                            Button("Retry connection") {
+                                match.start(channel, host: invite != nil)
+                            }.buttonStyle(.borderedProminent)
+                        } else {
+                            ProgressView()
+                            Button("Restart connection") { match.start(channel, host: invite != nil) }
                         }
                     } else {
                         if invite == nil {
@@ -245,10 +263,16 @@ private struct PairView: View {
                 }.padding()
             }
             .navigationTitle("Pair players")
-            .sheet(isPresented: $scanning) {
+            .sheet(isPresented: $scanning, onDismiss: {
+                if let scannedLink {
+                    self.scannedLink = nil
+                    receive(scannedLink)
+                }
+            }) {
                 Scanner { result in
+                    scannedLink = result
+                    if result == nil { error = "Scan failed. Paste the link instead." }
                     scanning = false
-                    if let result { receive(result) } else { error = "Scan failed. Paste the link instead." }
                 }
             }
         }

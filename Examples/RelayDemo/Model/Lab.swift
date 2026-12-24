@@ -169,6 +169,7 @@ enum MatchMove: Codable, Sendable {
     @Published var board = Board()
     @Published var status = ""
     @Published var connected = false
+    @Published var published = false
     @Published var ended = false
     private(set) var seat = 0
     private var link: NearbyLink<MatchMove>?
@@ -180,11 +181,14 @@ enum MatchMove: Codable, Sendable {
         status = host ? "Connecting to guest…" : "Waiting for the host to scan…"
         let transport = NearbyLink<MatchMove>(channel: channel)
         link = transport
+        transport.onProgress = { [weak self] message in self?.status = message }
         reader = Task { [weak self] in
             for await event in transport.events {
                 guard let self, self.link === transport else { return }
                 switch event {
-                case .listening: break
+                case .listening:
+                    self.published = true
+                    self.status = "Room published. Waiting for the host to connect…"
                 case .connected:
                     self.connected = true
                     self.status = host ? "Connected · You play X" : "Connected · You play O"
@@ -200,6 +204,7 @@ enum MatchMove: Codable, Sendable {
         do {
             if host { try transport.connect() } else { try transport.listen() }
         } catch {
+            link = nil
             transport.close()
             status = error.localizedDescription
             ended = true
@@ -237,6 +242,7 @@ enum MatchMove: Codable, Sendable {
         board = Board()
         connected = false
         ended = false
+        published = false
         status = ""
     }
 }
