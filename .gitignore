@@ -1,8 +1,54 @@
+# macOS and editor metadata
+.DS_Store
+._*
+*.swp
+*~
+
+# Swift Package Manager and Xcode build products
 .build/
 .swiftpm/
 DerivedData/
-xcuserdata/
-.DS_Store
+build/
+*.app/
+*.ipa
+*.xcarchive/
+*.dSYM/
+*.dSYM.zip
+*.doccarchive/
 
-# Xcode regenerates the demo workspace locally.
-Examples/RelayDemo/RelayDemo.xcodeproj/project.xcworkspace/
+# Per-user Xcode settings and the generated demo workspace
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+/Examples/RelayDemo/RelayDemo.xcodeproj/project.xcworkspace/
+
+# Test reports, coverage and local diagnostics
+*.xcresult/
+*.xctestrun
+*.profraw
+*.profdata
+*.xccovreport
+*.xccovarchive/
+*.log
+*.trace/
+*.crash
+
+# Local overrides, credentials and signing material
+Local.xcconfig
+*.local.xcconfig
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.key
+*.pem
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
+
+# Local StitchRelay snapshots and Git handoff bundles
+*.store
+/StitchRelay*.bundle

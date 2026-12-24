@@ -1,6 +1,13 @@
 # Contributing to StitchRelay
 
-Use a Mac with full Xcode, Swift 6 and an iOS simulator runtime. Open Package.swift to work on the libraries or Examples/RelayDemo/RelayDemo.xcodeproj to run StitchRelay Lab. Choose a local signing team for physical devices and keep personal project settings out of commits.
+Use a Mac with full Xcode, Swift 6 and an iOS simulator runtime. Open Package.swift to work on the libraries or Examples/RelayDemo/RelayDemo.xcodeproj to run StitchRelay Lab. Simulator builds work without a signing team. For physical devices, create the ignored file `Examples/RelayDemo/Local.xcconfig` with your own values. Omit the second line if you can use the default identifier.
+
+```xcconfig
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = com.example.stitchrelay.lab
+```
+
+Both Debug and Release load these settings. Selecting a team in the Xcode project editor can write it into the tracked project file, so check your diff before committing.
 
 ## Before submitting
 
